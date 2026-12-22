@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "server_name": "Omega Home Server",
+  "language": "en",
+  "network": {
+    "lan_ip": "192.168.1.50",
+    "lan_subnet": "192.168.1.0/24",
+    "gateway": "192.168.1.1",
+    "wifi_interface": "wlan0",
+    "hub_port": 8443,
+    "hub_proxy_engine": "auto",
+    "tls_mode": "custom_cert",
+    "tls_cert": "",
+    "tls_key": "",
+    "bind_backends_host": "127.0.0.1"
+  },
+  "security": {
+    "hub_sso_enabled": true,
+    "session_ttl_hours": 8,
+    "pin_min_length": 6,
+    "pin_max_attempts": 5,
+    "pin_lockout_seconds": 60,
+    "allow_insecure_http_lan": false
+  },
+  "modules": {
+    "hub": { "enabled": true, "port": 8443 },
+    "services": { "enabled": true, "port": 8080 },
+    "monitor": { "enabled": true, "port": 8090 },
+    "hosts": { "enabled": true, "port": 8085 },
+    "netwatch": { "enabled": true, "port": 8097 },
+    "speedtest": { "enabled": true, "port": 8099 },
+    "wireguard": { "enabled": false, "port": 8086 },
+    "ambient": { "enabled": false, "port": 8098 },
+    "adguard": {
+      "enabled": false,
+      "admin_loopback_port": 3000,
+      "admin_https_port": 8444,
+      "admin_https_hostname": "adguard.omega.local",
+      "dns_port": 5335,
+      "use_root": false
+    },
+    "telegram_bot": {
+      "enabled": false,
+      "allowed_user_ids": []
+    }
+  }
+}

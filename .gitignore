@@ -1,0 +1,82 @@
+# ==============================================================================
+# Omega Server — .gitignore (strict, public-repo safe)
+# ==============================================================================
+
+# Private development documents (excluded from public repository)
+docs/private/
+docs/01-AUDIT-REPORT.md
+
+# Environment & secrets
+.env
+*.env
+*.key
+*.pem
+*.crt
+*.csr
+*.p12
+*.pfx
+*.jks
+*.pub
+id_rsa*
+id_ed25519*
+authorized_keys
+known_hosts*
+hub.key
+auth.json
+*.secret
+*.secrets
+
+# Runtime configs, databases, and state (belong outside the repo in ~/.config / ~/.local)
+config.json
+hosts.json
+wireguard.json
+*_config.json
+*_db.json
+*.fails.json
+*.lock
+*.pid
+*.tmp
+*.bak
+*.bak-*
+*.corrupt-*
+.last_*
+.pending_ip
+
+# Logs & diagnostics
+*.log
+*.log.*
+*.out
+nohup.out
+diag_*.txt
+cpu_watch.log
+
+# Media, archives & third-party binaries
+*.mp3
+*.wav
+*.ogg
+*.flac
+*.tar.gz
+*.zip
+*.apk
+AdGuardHome/
+ambient_audio/
+certs/
+pki/
+
+# Python / JS / OS / IDE
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.coverage
+htmlcov/
+*.egg-info/
+dist/
+build/
+node_modules/
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

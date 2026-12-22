@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "hosts": [
+    {
+      "id": "workstation",
+      "name": "Home Workstation",
+      "ip": "192.168.1.40",
+      "mac": "AA:BB:CC:DD:EE:01",
+      "probe_port": 22,
+      "wol_port": 9,
+      "ssh_user": "",
+      "notes": "Main desktop PC on Ethernet"
+    },
+    {
+      "id": "nas-box",
+      "name": "Local NAS",
+      "ip": "192.168.1.45",
+      "mac": "AA:BB:CC:DD:EE:02",
+      "probe_port": 445,
+      "wol_port": 9,
+      "ssh_user": "",
+      "notes": "Backup storage node"
+    }
+  ]
+}

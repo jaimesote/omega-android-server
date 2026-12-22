@@ -1,0 +1,433 @@
+#!/usr/bin/env python3
+"""omega-ctl — Unified CLI for Omega Server (lifecycle, config, security, diagnostics, watchers)."""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from omega_server import __version__  # noqa: E402
+from omega_server.core.auth import generate_hub_keys, init_session_epoch, set_pin  # noqa: E402
+from omega_server.core.config import load_config, resolve_paths, save_config  # noqa: E402
+from omega_server.core.registry import MODULES, MODULES_BY_ID, PROFILES, enabled_modules, profile_module_ids  # noqa: E402
+from omega_server.core.tls import ensure_tls_certificate  # noqa: E402
+from omega_server.modules.adguard import adguard_status, restore_adguard_backup  # noqa: E402
+from omega_server.modules.hub import write_hub_artifacts  # noqa: E402
+from omega_server.modules.services import (  # noqa: E402
+    find_all_instance_processes,
+    find_orphan_disabled_processes,
+    list_services_status,
+    restart_service,
+    start_service,
+    stop_all_instance_services,
+    stop_service,
+)
+from omega_server.modules.telegram_bot import telegram_config_status  # noqa: E402
+from omega_server.modules.watchers import WATCHER_NAMES, run_watcher_once  # noqa: E402
+from omega_server.modules.wireguard import reconcile_interface, sweep_expired_guests  # noqa: E402
+from omega_server.ops.backup import create_backup  # noqa: E402
+from omega_server.ops.diagnostics import run_doctor  # noqa: E402
+from omega_server.ops.logrotate import rotate_logs  # noqa: E402
+from omega_server.ops.supervisor import supervise_once  # noqa: E402
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    """Bootstrap an isolated Omega Server instance (config, PIN, keys, SAN TLS cert, Caddyfile)."""
+    paths = resolve_paths()
+    paths.ensure_dirs()
+    cfg = load_config(paths)
+    cfg["language"] = args.lang
+    if args.server_name:
+        cfg["server_name"] = args.server_name
+    net = cfg["network"]
+    net["lan_ip"] = args.lan_ip
+    net["hub_port"] = int(args.hub_port)
+    net["hub_proxy_engine"] = args.engine
+    cfg["modules"]["hub"]["port"] = int(args.hub_port)
+    cfg["modules"]["services"]["port"] = int(args.services_port)
+    cfg["modules"]["monitor"]["port"] = int(args.monitor_port)
+    if args.profile:
+        chosen = profile_module_ids(args.profile, only_implemented=True)
+        # Never auto-enable unconfigured telegram_bot during init
+        if "telegram_bot" in chosen and not telegram_config_status(cfg, paths)["configured"]:
+            chosen.discard("telegram_bot")
+        for mid, mcfg in cfg["modules"].items():
+            if isinstance(mcfg, dict) and mid in MODULES_BY_ID:
+                mcfg["enabled"] = mid in chosen
+
+    pin = args.pin
+    if not pin:
+        p1 = getpass.getpass("Create Hub PIN (min 6 chars, no leading/trailing spaces): ")
+        p2 = getpass.getpass("Confirm Hub PIN: ")
+        if p1 != p2:
+            print("PINs do not match.", file=sys.stderr)
+            return 1
+        pin = p1
+    ok_pin, msg_pin = set_pin(pin, paths=paths)
+    if not ok_pin:
+        print(msg_pin, file=sys.stderr)
+        return 1
+
+    generate_hub_keys(paths, rotate=False)
+    init_session_epoch(paths, force_rotate=False)
+
+    ok_tls, cert_p, key_p, msg_tls = ensure_tls_certificate(net["lan_ip"], paths=paths)
+    if not ok_tls:
+        print(f"ERROR: TLS cert failed: {msg_tls}", file=sys.stderr)
+        return 1
+    net["tls_cert"] = str(cert_p)
+    net["tls_key"] = str(key_p)
+    net["tls_mode"] = "custom_cert"
+
+    try:
+        save_config(cfg, paths)
+    except ValueError as exc:
+        print(f"Config validation error: {exc}", file=sys.stderr)
+        return 2
+
+    caddy_p, idx_p = write_hub_artifacts(cfg, paths)
+    print(f"Initialized Omega Server v{__version__}")
+    print(f"  Hub URL   : https://{net['lan_ip']}:{net['hub_port']}/")
+    print(f"  Config    : {paths.config_file}")
+    print(f"  TLS Cert  : {cert_p}")
+    print(f"  Caddyfile : {caddy_p}")
+    print(f"  Hub HTML  : {idx_p}")
+    return 0
+
+
+def _cmd_start(args: argparse.Namespace) -> int:
+    paths = resolve_paths()
+    cfg = load_config(paths)
+    if args.module:
+        targets = [args.module]
+    else:
+        targets = [m.id for m in enabled_modules(cfg, only_implemented=True)]
+    targets = sorted(targets, key=lambda mid: 1 if mid == "hub" else 0)
+    rc = 0
+    for mid in targets:
+        if mid == "telegram_bot" and not args.module and not telegram_config_status(cfg, paths)["configured"]:
+            print(f"[SKIP] {mid}: {telegram_config_status(cfg, paths)['reason']}")
+            continue
+        ok, msg = start_service(mid, cfg, paths)
+        print(f"[{'OK' if ok else 'ERR'}] {mid}: {msg}")
+        if not ok:
+            rc = 1
+    return rc
+
+
+def _cmd_stop(args: argparse.Namespace) -> int:
+    paths = resolve_paths()
+    cfg = load_config(paths)
+    if args.module:
+        ok, msg = stop_service(args.module, cfg, paths, mark_manual=not args.no_manual_mark)
+        print(f"[{'OK' if ok else 'ERR'}] {args.module}: {msg}")
+        return 0 if ok else 1
+
+    ok_all, summary = stop_all_instance_services(cfg, paths, mark_manual=not args.no_manual_mark)
+    for mid in summary["stopped"]:
+        print(f"[OK] {mid}: Stopped '{mid}'.")
+    for err in summary["errors"]:
+        print(f"[ERR] {err}", file=sys.stderr)
+    if args.verify_clean:
+        residual = find_all_instance_processes(cfg, paths)
+        if residual:
+            print(f"[ERR] Verification failed — residual instance processes remain: {residual}", file=sys.stderr)
+            return 1
+    return 0 if ok_all else 1
+
+
+def _cmd_restart(args: argparse.Namespace) -> int:
+    paths = resolve_paths()
+    cfg = load_config(paths)
+    targets = [args.module] if args.module else [m.id for m in enabled_modules(cfg, only_implemented=True)]
+    rc = 0
+    for mid in targets:
+        if mid == "telegram_bot" and not args.module and not telegram_config_status(cfg, paths)["configured"]:
+            print(f"[SKIP] {mid}: {telegram_config_status(cfg, paths)['reason']}")
+            continue
+        ok, msg = restart_service(mid, cfg, paths)
+        print(f"[{'OK' if ok else 'ERR'}] {mid}: {msg}")
+        if not ok:
+            rc = 1
+    return rc
+
+
+def _cmd_boot(_args: argparse.Namespace) -> int:
+    paths = resolve_paths()
+    cfg = load_config(paths)
+    if shutil.which("termux-wake-lock"):
+        subprocess.run(["termux-wake-lock"], capture_output=True, timeout=5)
+    init_session_epoch(paths, force_rotate=True)
+    write_hub_artifacts(cfg, paths)
+    return _cmd_start(argparse.Namespace(module=None))
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    paths = resolve_paths()
+    cfg = load_config(paths)
+    services = list_services_status(cfg, paths)
+    orphans = find_orphan_disabled_processes(cfg, paths)
+    if args.json:
+        print(json.dumps(services, indent=2))
+        return 0
+    print(f"Omega Server v{__version__} — {len(services)} enabled modules")
+    for s in services:
+        state = str(s.get("operational_state") or ("running" if s["active"] else "stopped")).upper()
+        port_s = str(s["port"]) if s["port"] else "-"
+        pids_s = ",".join(str(x) for x in s["pids"]) or "-"
+        rss_s = f"{s['rss_mb']}MB" if s["rss_mb"] is not None else "-"
+        print(f"  {s['id']:<14} {state:<22} port={port_s:<6} pids={pids_s:<10} rss={rss_s} ({s['engine']})")
+    if orphans:
+        print(f"WARNING: disabled modules still running (orphans): {orphans}", file=sys.stderr)
+    return 0
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    report = run_doctor(config_only=args.config_only)
+    if args.json:
+        print(json.dumps(report, indent=2))
+        return 0 if report["ok"] else 1
+    status_lbl = "OK" if report["ok"] else "ISSUES FOUND"
+    print(
+        f"Omega Server Doctor — overall={status_lbl} "
+        f"(config_ok={report['config_ok']}, operational_ok={report['operational_ok']}, proxy={report['proxy_engine']})"
+    )
+    for c in report["checks"]:
+        mark = "OK" if c["ok"] else ("FAIL" if c["severity"] == "error" else "WARN")
+        print(f"  [{mark:<4}] {c['name']:<30} {c['detail']}")
+    if report["advisories"]:
+        print("Advisories:", ", ".join(report["advisories"]))
+    return 0 if report["ok"] else 1
+
+
+def _cmd_set_pin(args: argparse.Namespace) -> int:
+    paths = resolve_paths()
+    pin = args.pin
+    if not pin:
+        p1 = getpass.getpass("New Hub PIN (min 6 chars, no leading/trailing spaces): ")
+        p2 = getpass.getpass("Confirm Hub PIN: ")
+        if p1 != p2:
+            print("PINs do not match.", file=sys.stderr)
+            return 1
+        pin = p1
+    ok, msg = set_pin(pin, paths=paths)
+    print(msg)
+    return 0 if ok else 1
+
+
+def _cmd_rotate_key(_args: argparse.Namespace) -> int:
+    paths = resolve_paths()
+    cfg = load_config(paths)
+    generate_hub_keys(paths, rotate=True)
+    write_hub_artifacts(cfg, paths)
+    print("Rotated Hub SSO keys & session epoch (all existing sessions invalidated). Restart 'hub' to apply provenance.")
+    return 0
+
+
+def _cmd_modules(args: argparse.Namespace) -> int:
+    paths = resolve_paths()
+    cfg = load_config(paths)
+    mods = cfg.setdefault("modules", {})
+    if args.enable:
+        spec = MODULES_BY_ID.get(args.enable)
+        if spec is None:
+            print(f"Unknown module: {args.enable}", file=sys.stderr)
+            return 1
+        if not spec.implemented:
+            print(f"Module '{args.enable}' is planned for {spec.milestone} and not implemented yet.", file=sys.stderr)
+            return 1
+        mods.setdefault(args.enable, {})["enabled"] = True
+        save_config(cfg, paths)
+        write_hub_artifacts(cfg, paths)
+        print(f"Enabled '{args.enable}' and regenerated Hub config.")
+        return 0
+    if args.disable:
+        if args.disable in ("hub", "services"):
+            print("Cannot disable core modules 'hub' or 'services'.", file=sys.stderr)
+            return 1
+        if args.disable not in MODULES_BY_ID:
+            print(f"Unknown module: {args.disable}", file=sys.stderr)
+            return 1
+        # Stop running process BEFORE disabling to prevent orphan processes!
+        ok_stop, msg_stop = stop_service(args.disable, cfg, paths, mark_manual=False)
+        if not ok_stop:
+            print(f"ERROR: refused to disable '{args.disable}' because stopping it failed: {msg_stop}", file=sys.stderr)
+            return 1
+        mods.setdefault(args.disable, {})["enabled"] = False
+        save_config(cfg, paths)
+        write_hub_artifacts(cfg, paths)
+        print(f"Stopped and disabled '{args.disable}' and regenerated Hub config.")
+        return 0
+    for m in MODULES:
+        en = bool((mods.get(m.id) or {}).get("enabled", False))
+        flag = "ON " if (en and m.implemented) else ("---" if not m.implemented else "off")
+        stage = f"[{m.milestone}{'' if m.implemented else ' planned'}]"
+        print(f"  [{flag}] {m.id:<16} {stage:<14} {m.name_en}")
+    return 0
+
+
+def _cmd_render(_args: argparse.Namespace) -> int:
+    paths = resolve_paths()
+    cfg = load_config(paths)
+    caddy, idx = write_hub_artifacts(cfg, paths)
+    print(f"Rendered: {caddy} and {idx}")
+    return 0
+
+
+def _cmd_watch(args: argparse.Namespace) -> int:
+    paths = resolve_paths()
+    cfg = load_config(paths)
+    targets = list(WATCHER_NAMES) if args.name == "all" else [args.name]
+    results: dict[str, object] = {}
+    for wname in targets:
+        results[wname] = run_watcher_once(wname, cfg=cfg, paths=paths)
+    print(json.dumps(results, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _cmd_update(args: argparse.Namespace) -> int:
+    """Safe update preserving user config, AdGuard YAML, data, certs, and secrets."""
+    paths = resolve_paths()
+    paths.ensure_dirs()
+    backup_path = create_backup(paths=paths, include_secrets=False)
+    print(f"Created pre-update config backup: {backup_path}")
+
+    if args.pull and (paths.repo_dir / ".git").is_dir():
+        proc = subprocess.run(
+            ["git", "-C", str(paths.repo_dir), "pull", "--ff-only"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if proc.returncode != 0:
+            print(f"git pull failed: {(proc.stderr or proc.stdout).strip()}", file=sys.stderr)
+            return 1
+        print(proc.stdout.strip() or "Repository up to date.")
+
+    cfg = load_config(paths)
+    save_config(cfg, paths)
+    caddy_p, idx_p = write_hub_artifacts(cfg, paths)
+    print(f"Regenerated Hub artifacts: {caddy_p}, {idx_p}")
+
+    restart_errors: list[str] = []
+    if args.restart:
+        active_ids = [s["id"] for s in list_services_status(cfg, paths) if s["active"] or s["pids"]]
+        active_ids = sorted(active_ids, key=lambda mid: 1 if mid == "hub" else 0)
+        for mid in active_ids:
+            ok, msg = restart_service(mid, cfg, paths)
+            print(f"[{'OK' if ok else 'ERR'}] restart {mid}: {msg}")
+            if not ok:
+                restart_errors.append(f"{mid}: {msg}")
+
+    report = run_doctor(paths, config_only=not args.restart)
+    ok_final = report["ok"] and not restart_errors
+    print(
+        f"Post-update doctor: {'OK' if ok_final else 'ISSUES FOUND'} "
+        f"(config_ok={report['config_ok']}, operational_ok={report['operational_ok']}, restart_errors={len(restart_errors)})"
+    )
+    return 0 if ok_final else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="omega-ctl", description="Omega Server CLI")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_init = sub.add_parser("init", help="Initialize isolated config, PIN, Hub keys, SAN TLS cert & Caddyfile")
+    p_init.add_argument("--lan-ip", default="127.0.0.1")
+    p_init.add_argument("--hub-port", type=int, default=8443)
+    p_init.add_argument("--services-port", type=int, default=8080)
+    p_init.add_argument("--monitor-port", type=int, default=8090)
+    p_init.add_argument("--profile", choices=PROFILES, default="")
+    p_init.add_argument("--engine", choices=("auto", "caddy", "python_tls"), default="auto")
+    p_init.add_argument("--lang", choices=("en", "es"), default="en")
+    p_init.add_argument("--server-name", default="Omega Server")
+    p_init.add_argument("--pin", default="")
+    p_init.set_defaults(func=_cmd_init)
+
+    p_start = sub.add_parser("start", help="Start enabled modules (or one module)")
+    p_start.add_argument("module", nargs="?")
+    p_start.set_defaults(func=_cmd_start)
+
+    p_stop = sub.add_parser("stop", help="Stop enabled modules + any disabled orphans (or one module)")
+    p_stop.add_argument("module", nargs="?")
+    p_stop.add_argument("--no-manual-mark", action="store_true")
+    p_stop.add_argument("--verify-clean", action="store_true", help="Fail if any residual instance process remains")
+    p_stop.set_defaults(func=_cmd_stop)
+
+    p_restart = sub.add_parser("restart", help="Restart enabled modules (or one module)")
+    p_restart.add_argument("module", nargs="?")
+    p_restart.set_defaults(func=_cmd_restart)
+
+    p_boot = sub.add_parser("boot", help="Boot sequence (rotates session epoch & starts enabled modules)")
+    p_boot.set_defaults(func=_cmd_boot)
+
+    p_status = sub.add_parser("status", help="Show live status of enabled modules")
+    p_status.add_argument("--json", action="store_true")
+    p_status.set_defaults(func=_cmd_status)
+
+    p_doc = sub.add_parser("doctor", help="Run health, runtime & security diagnostics")
+    p_doc.add_argument("--json", action="store_true")
+    p_doc.add_argument("--config-only", action="store_true", help="Only validate config/security (do not require running services)")
+    p_doc.set_defaults(func=_cmd_doctor)
+
+    p_pin = sub.add_parser("set-pin", help="Set or update the Hub PIN")
+    p_pin.add_argument("--pin", default="")
+    p_pin.set_defaults(func=_cmd_set_pin)
+
+    p_rot = sub.add_parser("rotate-hub-key", help="Rotate Hub SSO keys & session epoch")
+    p_rot.set_defaults(func=_cmd_rotate_key)
+
+    p_mod = sub.add_parser("modules", help="List, enable, or disable modules (stops before disabling)")
+    p_mod.add_argument("--enable", default="")
+    p_mod.add_argument("--disable", default="")
+    p_mod.set_defaults(func=_cmd_modules)
+
+    p_ren = sub.add_parser("render", help="Regenerate Caddyfile, Hub index.html & sync AdGuard YAML safely")
+    p_ren.set_defaults(func=_cmd_render)
+
+    p_sup = sub.add_parser("supervise", help="Run one supervisor check pass")
+    p_sup.set_defaults(func=lambda _a: (print(json.dumps(supervise_once(), indent=2)) or 0))
+
+    p_lr = sub.add_parser("logrotate", help="Rotate oversized logs in place")
+    p_lr.set_defaults(func=lambda _a: (print("Rotated:", rotate_logs()) or 0))
+
+    p_bk = sub.add_parser("backup", help="Export local config backup (excludes secrets by default)")
+    p_bk.add_argument("--include-secrets", action="store_true")
+    p_bk.set_defaults(func=lambda a: (print(create_backup(include_secrets=a.include_secrets)) or 0))
+
+    p_watch = sub.add_parser("watch", help="Run one pass of a watcher (or 'all')")
+    p_watch.add_argument("name", choices=(*WATCHER_NAMES, "all"))
+    p_watch.set_defaults(func=_cmd_watch)
+
+    p_wgs = sub.add_parser("wg-sweep", help="Sweep expired WireGuard guest peers")
+    p_wgs.set_defaults(func=lambda _a: (print(json.dumps(sweep_expired_guests(), indent=2)) or 0))
+
+    p_wgr = sub.add_parser("wg-reconcile", help="Reconcile WireGuard store against authorized local interface")
+    p_wgr.set_defaults(func=lambda _a: (lambda res: (print(json.dumps(res, indent=2)) or (0 if res.get("ok") else 1)))(reconcile_interface()))
+
+    p_ags = sub.add_parser("adguard-status", help="Show independent AdGuard proxy, backend & live DNS diagnostics")
+    p_ags.set_defaults(func=lambda _a: (print(json.dumps(adguard_status(load_config(), resolve_paths(), probe_dns=True), indent=2)) or 0))
+
+    p_agb = sub.add_parser("adguard-restore-backup", help="Restore AdGuardHome.yaml from AdGuardHome.yaml.bak")
+    p_agb.set_defaults(func=lambda _a: (lambda ok, msg: (print(msg) or (0 if ok else 1)))(*restore_adguard_backup()))
+
+    p_upd = sub.add_parser("update", help="Safe update preserving user config, data, and secrets")
+    p_upd.add_argument("--pull", action="store_true", help="Run git pull --ff-only before regenerating artifacts")
+    p_upd.add_argument("--restart", action="store_true", help="Restart currently active services after update")
+    p_upd.set_defaults(func=_cmd_update)
+
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

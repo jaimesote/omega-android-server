@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "interface": "wg0",
+  "endpoint": "vpn.example.com:51820",
+  "server_public_key": "",
+  "subnet": "10.66.66.0/24",
+  "dns": "10.66.66.1",
+  "allowed_ips": "0.0.0.0/0, ::/0",
+  "persistent_keepalive": 25,
+  "peers": []
+}
