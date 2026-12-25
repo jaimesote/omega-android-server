@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import socket
 import time
 from typing import Any
@@ -33,9 +34,14 @@ def run_once(
     wcfg = (c.get("modules") or {}).get("watcher_connectivity") or {}
     fail_threshold = max(1, int(wcfg.get("fail_threshold", 3)))
 
-    gw = str((c.get("network") or {}).get("gateway") or "").strip()
+    net_cfg = c.get("network") or {}
+    gw = str(net_cfg.get("gateway") or "").strip()
+    lan_ip = str(net_cfg.get("lan_ip") or "").strip()
     if not gw:
-        gw, _ = detect_default_gateway()
+        # In isolated loopback sandboxes (lan_ip=127.0.0.1) or when host gateway probing is disabled,
+        # never fall back to probing the host machine's real LAN router.
+        if is_private_lan_ip(lan_ip) and os.environ.get("OMEGA_DISABLE_HOST_GATEWAY_PROBE", "0") != "1":
+            gw, _ = detect_default_gateway()
 
     if not gw or not is_private_lan_ip(gw):
         return {"available": False, "gateway": None, "status": "unavailable", "alerted": False}

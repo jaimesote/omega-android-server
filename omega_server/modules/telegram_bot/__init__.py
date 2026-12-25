@@ -22,7 +22,7 @@ from omega_server.modules.monitor import (
     get_memory_info,
     get_storage_info,
     get_uptime_human,
-    sample_cpu_once,
+    sample_cpu_blocking,
 )
 from omega_server.modules.netwatch import scan_lan_devices
 from omega_server.modules.services import list_services_status
@@ -32,22 +32,18 @@ LOG = logging.getLogger("omega.telegram_bot")
 
 
 def telegram_config_status(cfg: dict[str, Any] | None = None, paths: OmegaPaths | None = None) -> dict[str, Any]:
-    """Check whether Telegram bot has both a valid token (.env) and non-empty allowlist (fail-closed)."""
+    """Check whether Telegram bot has both a valid token (.env) and non-empty user allowlist (fail-closed)."""
     p = paths or resolve_paths()
     c = cfg if cfg is not None else load_config(p)
     env_vals = load_env_file(paths=p, allowed_keys={"TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"})
     token = (env_vals.get("TELEGRAM_BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
-    bot_cfg = (c.get("modules") or {}).get("telegram_bot") or {}
-    ids = {str(x).strip() for x in (bot_cfg.get("allowed_user_ids") or []) if str(x).strip()}
-    env_chat = (env_vals.get("TELEGRAM_CHAT_ID") or os.getenv("TELEGRAM_CHAT_ID") or "").strip()
-    if env_chat:
-        ids.add(env_chat)
+    ids = allowed_user_ids(c, p)
 
     missing: list[str] = []
     if not token:
         missing.append("TELEGRAM_BOT_TOKEN")
     if not ids:
-        missing.append("allowed_user_ids/TELEGRAM_CHAT_ID")
+        missing.append("allowed_user_ids")
     configured = len(missing) == 0
     reason = "Configured" if configured else f"Telegram bot not configured (missing: {', '.join(missing)})."
     return {
@@ -60,24 +56,33 @@ def telegram_config_status(cfg: dict[str, Any] | None = None, paths: OmegaPaths 
 
 
 def allowed_user_ids(cfg: dict[str, Any], paths: OmegaPaths | None = None) -> set[str]:
-    """Return configured Telegram user/chat allowlist (fail-closed: empty set denies everyone)."""
+    """Return configured Telegram user ID allowlist (fail-closed: empty set denies everyone).
+
+    Never includes negative group/supergroup chat IDs. Falls back to TELEGRAM_CHAT_ID only
+    when config allowed_user_ids is empty and TELEGRAM_CHAT_ID is a positive numeric user ID.
+    """
     p = paths or resolve_paths()
-    env_vals = load_env_file(paths=p, allowed_keys={"TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"})
     bot_cfg = (cfg.get("modules") or {}).get("telegram_bot") or {}
-    ids = {str(x).strip() for x in (bot_cfg.get("allowed_user_ids") or []) if str(x).strip()}
-    env_chat = (env_vals.get("TELEGRAM_CHAT_ID") or os.getenv("TELEGRAM_CHAT_ID") or "").strip()
-    if env_chat:
-        ids.add(env_chat)
+    ids = {
+        val
+        for raw in (bot_cfg.get("allowed_user_ids") or [])
+        if (val := str(raw).strip()) and not val.startswith("-") and val.isdigit()
+    }
+    if not ids:
+        env_vals = load_env_file(paths=p, allowed_keys={"TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"})
+        env_chat = (env_vals.get("TELEGRAM_CHAT_ID") or os.getenv("TELEGRAM_CHAT_ID") or "").strip()
+        if env_chat and not env_chat.startswith("-") and env_chat.isdigit():
+            ids.add(env_chat)
     return ids
 
 
 def is_authorized_sender(user_id: str | int | None, chat_id: str | int | None, allowlist: set[str]) -> bool:
-    """Fail-closed authorization: empty allowlist rejects every request."""
+    """Fail-closed authorization strictly by sender user_id (never authorizes by chat_id)."""
+    _ = chat_id
     if not allowlist:
         return False
     u = str(user_id).strip() if user_id is not None else ""
-    c = str(chat_id).strip() if chat_id is not None else ""
-    return bool((u and u in allowlist) or (c and c in allowlist))
+    return bool(u and not u.startswith("-") and u in allowlist)
 
 
 def handle_command(
@@ -135,7 +140,7 @@ def handle_command(
 
     if cmd == "/monitor":
         na = "No disponible" if lang == "es" else "Not available"
-        cpu = sample_cpu_once(allow_root=False)
+        cpu = sample_cpu_blocking(window_s=0.2, allow_root=False)
         mem = get_memory_info()
         disk = get_storage_info()
         bat = get_battery_info()

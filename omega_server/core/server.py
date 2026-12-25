@@ -91,18 +91,36 @@ class OmegaRequestHandler(BaseHTTPRequestHandler):
     max_body_bytes = 32 * 1024
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-        # Keep logs compact to protect eMMC flash storage
-        sys.stderr.write(f"[{time.strftime('%H:%M:%S')}] {self.command} {self.path} -> {format % args}\n")
+        # Keep logs compact to protect eMMC flash storage and prevent log injection
+        cmd = str(getattr(self, "command", "") or "").replace("\r", "").replace("\n", "")
+        path = str(getattr(self, "path", "") or "").replace("\r", "").replace("\n", "")
+        try:
+            msg = (format % args) if args else str(format)
+        except Exception:
+            msg = str(format)
+        msg = msg.replace("\r", "").replace("\n", "")
+        sys.stderr.write(f"[{time.strftime('%H:%M:%S')}] {cmd} {path} -> {msg}\n")
 
-    def _send_security_headers(self) -> None:
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("X-Frame-Options", "SAMEORIGIN")
-        self.send_header("Referrer-Policy", "no-referrer")
+    def _send_security_headers(self, *, skip: set[str] | frozenset[str] = frozenset()) -> None:
+        if "x-content-type-options" not in skip:
+            self.send_header("X-Content-Type-Options", "nosniff")
+        if "x-frame-options" not in skip:
+            self.send_header("X-Frame-Options", "DENY")
+        if "referrer-policy" not in skip:
+            self.send_header("Referrer-Policy", "no-referrer")
+        if "content-security-policy" not in skip:
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+                "img-src 'self' data:; media-src 'self'; connect-src 'self'; object-src 'none'; "
+                "base-uri 'self'; frame-ancestors 'none'",
+            )
 
     def send_json(self, status: int, payload: Any, *, extra_headers: dict[str, str] | None = None) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        skip = {k.lower() for k in (extra_headers or {})}
         self.send_response(status)
-        self._send_security_headers()
+        self._send_security_headers(skip=skip)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
@@ -113,8 +131,9 @@ class OmegaRequestHandler(BaseHTTPRequestHandler):
 
     def send_html(self, status: int, html_text: str, *, extra_headers: dict[str, str] | None = None) -> None:
         body = html_text.encode("utf-8")
+        skip = {k.lower() for k in (extra_headers or {})}
         self.send_response(status)
-        self._send_security_headers()
+        self._send_security_headers(skip=skip)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))

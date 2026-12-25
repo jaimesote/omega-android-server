@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import json
 import os
 import shutil
 import subprocess
@@ -37,7 +38,13 @@ from omega_server.core.process import (
 )
 from omega_server.core.registry import MODULES, MODULES_BY_ID, enabled_modules, module_port
 from omega_server.core.server import OmegaRequestHandler
-from omega_server.core.web_panel import enforce_hub_auth, run_loopback_server, serve_shared_asset
+from omega_server.core.web_panel import (
+    enforce_hub_auth,
+    localized_panel_title,
+    run_loopback_server,
+    send_panel_html,
+    serve_shared_asset,
+)
 from omega_server.modules.adguard import (
     adguard_status,
     find_adguard_binary,
@@ -56,9 +63,8 @@ def _service_pids(module_id: str, cfg: dict[str, Any], paths: OmegaPaths) -> lis
         return []
     if module_id == "hub":
         caddy_pids = [pid for pid, _ in find_binary_pids("caddy", match_arg=str(paths.caddyfile))]
-        if caddy_pids:
-            return caddy_pids
-        return [pid for pid, _ in find_module_pids("omega_server.modules.hub.proxy", config_dir=paths.config_dir)]
+        py_pids = [pid for pid, _ in find_module_pids("omega_server.modules.hub.proxy", config_dir=paths.config_dir)]
+        return sorted(set(caddy_pids + py_pids))
     if module_id == "adguard":
         proxy_pids = [pid for pid, _ in find_module_pids("omega_server.modules.adguard", config_dir=paths.config_dir)]
         bin_pids = find_adguard_binary_pids(paths)
@@ -167,6 +173,9 @@ def start_service(module_id: str, cfg: dict[str, Any], paths: OmegaPaths) -> tup
         return False, f"Unknown module: {module_id}"
     if not spec.implemented:
         return False, f"Module '{module_id}' is planned for {spec.milestone} and not implemented yet."
+    mod_cfg = (cfg.get("modules") or {}).get(module_id) or {}
+    if not bool(mod_cfg.get("enabled", False)):
+        return False, f"Module '{module_id}' is disabled in config.json (enable it first with: omega-ctl modules --enable {module_id})."
 
     with named_lock("service-control", paths):
         set_manual_stop(module_id, False, paths)
@@ -193,9 +202,11 @@ def start_service(module_id: str, cfg: dict[str, Any], paths: OmegaPaths) -> tup
                 if not py_pids:
                     if port and (is_port_in_use(port, lan_ip) or not can_bind_port(port, lan_ip)):
                         return False, f"Port conflict: {lan_ip}:{port} is already in use by another process."
-                    spawn_module("omega_server.modules.adguard", service_id="adguard", paths=paths, extra_args=[str(port)])
+                    ag_proc = spawn_module("omega_server.modules.adguard", service_id="adguard", paths=paths, extra_args=[str(port)])
                     deadline = time.monotonic() + 6.0
                     while time.monotonic() < deadline and not is_port_in_use(port, lan_ip):
+                        if ag_proc.poll() is not None:
+                            return False, f"AdGuard isolated HTTPS proxy exited early with code {ag_proc.returncode} (see {paths.logs_dir / 'adguard.log'})."
                         time.sleep(0.15)
                     if not is_port_in_use(port, lan_ip):
                         return False, f"AdGuard isolated HTTPS proxy failed to open {lan_ip}:{port}."
@@ -222,6 +233,7 @@ def start_service(module_id: str, cfg: dict[str, Any], paths: OmegaPaths) -> tup
         if port and (is_port_in_use(port, bind_host) or not can_bind_port(port, bind_host)):
             return False, f"Port conflict: {bind_host}:{port} is already in use by another process."
 
+        proc: subprocess.Popen | None = None
         if module_id == "hub":
             if read_hub_secrets(paths) is None:
                 return False, "Hub keys missing or insecure permissions (fail-closed)."
@@ -234,7 +246,7 @@ def start_service(module_id: str, cfg: dict[str, Any], paths: OmegaPaths) -> tup
                 env = {**os.environ, **caddy_env(paths)}
                 paths.ensure_dirs()
                 with open(paths.logs_dir / "hub.log", "a", encoding="utf-8") as logf:
-                    subprocess.Popen(
+                    proc = subprocess.Popen(
                         [caddy_bin, "run", "--config", str(paths.caddyfile)],
                         stdin=subprocess.DEVNULL,
                         stdout=logf,
@@ -244,14 +256,16 @@ def start_service(module_id: str, cfg: dict[str, Any], paths: OmegaPaths) -> tup
                         close_fds=True,
                     )
             else:
-                spawn_module("omega_server.modules.hub.proxy", service_id="hub", paths=paths, extra_args=[str(port)])
+                proc = spawn_module("omega_server.modules.hub.proxy", service_id="hub", paths=paths, extra_args=[str(port)])
         elif spec.entrypoint:
-            spawn_module(spec.entrypoint, service_id=module_id, paths=paths, extra_args=[str(port)] if port else None)
+            proc = spawn_module(spec.entrypoint, service_id=module_id, paths=paths, extra_args=[str(port)] if port else None)
         else:
             return False, f"Module '{module_id}' has no runnable entrypoint."
 
         deadline = time.monotonic() + 6.0
         while time.monotonic() < deadline:
+            if proc is not None and proc.poll() is not None:
+                return False, f"Module '{module_id}' exited early with code {proc.returncode} (see {paths.logs_dir / (module_id + '.log')})."
             if service_status(module_id, cfg, paths)["active"]:
                 return True, f"Started '{module_id}' on {bind_host}:{port}." if port else f"Started '{module_id}'."
             time.sleep(0.15)
@@ -308,7 +322,14 @@ def stop_all_instance_services(
     residual = find_all_instance_processes(cfg, paths)
     if residual:
         errors.append(f"Residual instance processes still running: {residual}")
-    return len(errors) == 0 and not residual, {"stopped": stopped, "errors": errors, "residual": residual}
+    actually_stopped = [mid for mid in stopped if mid in running_map and mid not in residual]
+    return len(errors) == 0 and not residual, {
+        "stopped": stopped,
+        "actually_stopped": actually_stopped,
+        "was_running": sorted(running_map.keys()),
+        "errors": errors,
+        "residual": residual,
+    }
 
 
 def restart_service(module_id: str, cfg: dict[str, Any], paths: OmegaPaths) -> tuple[bool, str]:
@@ -321,55 +342,120 @@ def restart_service(module_id: str, cfg: dict[str, Any], paths: OmegaPaths) -> t
 
 def _render_html(cfg: dict[str, Any]) -> str:
     lang = normalize_lang(cfg.get("language"))
-    server_name = html.escape(str(cfg.get("server_name") or "Omega Server"))
+    server_name_raw = str(cfg.get("server_name") or "Omega Server")
+    server_name_js = json.dumps(server_name_raw).replace("<", "\\u003c")
+    page_title = localized_panel_title(cfg, "Service & Port Manager", "Gestor de Servicios y Puertos")
+    refresh_aria = "Actualizar servicios" if lang == "es" else "Refresh services"
     return f"""<!DOCTYPE html>
 <html lang="{lang}">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>{server_name} · Services</title>
+<title>{page_title}</title>
 <link rel="stylesheet" href="shared/theme.css">
 <style>
   .srv-meta{{display:flex;gap:12px;flex-wrap:wrap;font-size:.8rem;color:var(--omega-text-muted);background:rgba(0,0,0,.22);padding:8px 10px;border-radius:8px}}
   .srv-meta strong{{color:var(--omega-text)}}
   .srv-actions{{display:flex;gap:8px;flex-wrap:wrap;margin-top:4px}}
   .srv-actions button{{flex:1;min-width:84px}}
+  .srv-diag{{font-size:.78rem;color:#fbbf24;background:rgba(245,158,11,.08);border:1px solid rgba(245,158,11,.3);border-radius:8px;padding:8px 10px}}
+  .srv-orphans{{border-color:rgba(245,158,11,.45);background:rgba(245,158,11,.08)}}
 </style>
 </head>
 <body>
 <div class="omega-container">
   <div class="omega-topbar">
     <a class="omega-back" href="/">← <span data-en="Back to Hub" data-es="Volver al Hub">Back to Hub</span></a>
-    <div class="omega-lang-switch">
-      <button id="lang-en" type="button" onclick="OmegaUI.setLang('en')">EN</button>
-      <button id="lang-es" type="button" onclick="OmegaUI.setLang('es')">ES</button>
+    <div class="omega-lang-switch" role="group" aria-label="Language">
+      <button id="lang-en" type="button">EN</button>
+      <button id="lang-es" type="button">ES</button>
     </div>
   </div>
   <header class="omega-header">
     <div>
-      <h1>📡 <span data-en="Service & Port Manager" data-es="Gestor de Servicios y Puertos">Service & Port Manager</span></h1>
+      <h1>📡 <span data-en="Service & Port Manager" data-es="Gestor de Servicios y Puertos">Service &amp; Port Manager</span></h1>
       <p data-en="Control active modules, inspect live sockets and memory usage" data-es="Controla módulos activos, inspecciona sockets en vivo y uso de memoria"></p>
     </div>
-    <button class="omega-btn omega-btn--ghost" type="button" onclick="loadServices()">🔄</button>
+    <button id="refreshBtn" class="omega-btn omega-btn--ghost" type="button" aria-label="{html.escape(refresh_aria)}" title="{html.escape(refresh_aria)}">🔄</button>
   </header>
-  <div id="grid" class="omega-grid"></div>
+  <main class="omega-main">
+    <section id="orphansBanner" class="omega-card srv-orphans" hidden role="alert"></section>
+    <div id="grid" class="omega-grid"></div>
+  </main>
 </div>
 <script src="shared/common.js"></script>
 <script>
 const lang = OmegaUI.getLang("{lang}");
+const SERVER_NAME = {server_name_js};
+document.documentElement.lang = lang;
+document.title = SERVER_NAME + " · " + (lang === "es" ? "Gestor de Servicios y Puertos" : "Service & Port Manager");
 document.getElementById("lang-" + lang).classList.add("active");
+document.getElementById("lang-en").addEventListener("click", () => OmegaUI.setLang("en"));
+document.getElementById("lang-es").addEventListener("click", () => OmegaUI.setLang("es"));
 document.querySelectorAll("[data-en]").forEach(el => el.textContent = el.getAttribute("data-" + lang));
+const refreshBtn = document.getElementById("refreshBtn");
+const refreshLabel = lang === "es" ? "Actualizar servicios" : "Refresh services";
+refreshBtn.setAttribute("aria-label", refreshLabel);
+refreshBtn.title = refreshLabel;
 
 function esc(s){{return String(s||"").replace(/[&<>"']/g,m=>({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}}[m]));}}
 
+let isLoading = false;
+const pendingIds = new Set();
+
+function renderOrphans(orphans) {{
+  const banner = document.getElementById("orphansBanner");
+  const entries = Object.entries(orphans || {{}}).filter(([, pids]) => Array.isArray(pids) && pids.length > 0);
+  if (!entries.length) {{
+    banner.hidden = true;
+    banner.innerHTML = "";
+    return;
+  }}
+  const heading = lang === "es"
+    ? "⚠️ Procesos huérfanos de módulos desactivados detectados"
+    : "⚠️ Orphan processes detected for disabled modules";
+  const detail = entries.map(([mid, pids]) => `${{esc(mid)}} (PIDs: ${{esc(pids.join(", "))}})`).join(" · ");
+  const hint = lang === "es"
+    ? "Ejecuta omega-ctl supervise o omega-ctl stop para limpiarlos."
+    : "Run omega-ctl supervise or omega-ctl stop to clean them up.";
+  banner.innerHTML = `<strong>${{heading}}</strong><div style="font-size:.83rem">${{detail}}</div><small style="color:var(--omega-text-muted)">${{hint}}</small>`;
+  banner.hidden = false;
+}}
+
+function formatDegradationNote(s) {{
+  if (s.adguard && !s.active) {{
+    const ag = s.adguard;
+    const stateMap = {{
+      degraded_no_binary: lang === "es" ? "Binario AdGuardHome no instalado (DNS inactivo)." : "AdGuardHome binary not installed (DNS inactive).",
+      degraded_proxy_only: lang === "es" ? "Proxy HTTPS activo pero backend AdGuardHome detenido." : "HTTPS proxy running, but AdGuardHome backend is stopped.",
+      degraded_dns_unreachable: lang === "es" ? "Backend activo pero la sonda DNS UDP falló." : "Backend running, but UDP DNS probe failed.",
+      degraded_proxy_stopped: lang === "es" ? "Backend activo pero proxy HTTPS aislado detenido." : "Backend running, but isolated HTTPS proxy is stopped.",
+      stopped: lang === "es" ? "Proxy HTTPS y binario AdGuardHome detenidos." : "HTTPS proxy and AdGuardHome binary are stopped."
+    }};
+    const parts = [stateMap[ag.overall_state] || ag.overall_state];
+    if (ag.dns && ag.dns.probe_error && ag.overall_state === "degraded_dns_unreachable") {{
+      parts.push(`DNS: ${{ag.dns.probe_error}}`);
+    }}
+    return `<div class="srv-diag">⚠️ ${{esc(parts.join(" "))}}</div>`;
+  }}
+  if (s.telegram && s.operational_state === "unconfigured") {{
+    return `<div class="srv-diag">ℹ️ ${{esc(s.telegram.reason || "")}}</div>`;
+  }}
+  return "";
+}}
+
 function loadServices() {{
+  if (isLoading) return;
+  isLoading = true;
   OmegaUI.apiFetch("api/services").then(res => {{
     if (!res.ok) return;
+    renderOrphans(res.data.orphans);
     const grid = document.getElementById("grid");
     const na = lang === "es" ? "No disponible" : "Not available";
     grid.innerHTML = (res.data.services || []).map(s => {{
       const name = lang === "es" ? s.name_es : s.name_en;
       const desc = lang === "es" ? s.desc_es : s.desc_en;
+      const isBusy = pendingIds.has(s.id);
       let badge;
       if (s.active) {{
         badge = `<span class="omega-badge omega-badge--green">${{lang==="es"?"Activo":"Active"}}</span>`;
@@ -385,36 +471,54 @@ function loadServices() {{
       const portTxt = s.port ? `:${{s.port}}` : "—";
       const rssTxt = s.rss_mb != null ? `${{s.rss_mb}} MB` : na;
       const openLink = s.proxy_path ? `<a class="omega-badge omega-badge--blue" style="text-decoration:none" href="${{esc(s.proxy_path)}}">${{esc(s.proxy_path)}} ↗</a>` : "";
-      const disableSelf = (s.id === "services" || s.id === "hub") ? "disabled" : "";
+      const disableSelf = (s.id === "services" || s.id === "hub");
+      const diagHtml = formatDegradationNote(s);
       return `<div class="omega-card">
         <div class="omega-card-header"><strong>${{esc(s.icon)}} ${{esc(name)}}</strong><span style="display:flex;gap:6px;align-items:center">${{openLink}}${{badge}}</span></div>
         <p style="font-size:.83rem;color:var(--omega-text-muted)">${{esc(desc)}}</p>
+        ${{diagHtml}}
         <div class="srv-meta">
           <span>${{lang==="es"?"Puerto":"Port"}}: <strong>${{esc(portTxt)}}</strong></span>
-          <span>PIDs: <strong>${{(s.pids||[]).join(",")||"—"}}</strong></span>
+          <span>PIDs: <strong>${{esc((s.pids||[]).join(",")||"—")}}</strong></span>
           <span>RAM: <strong>${{esc(rssTxt)}}</strong></span>
         </div>
         <div class="srv-actions">
-          <button class="omega-btn omega-btn--green" onclick="act('${{esc(s.id)}}','start')" ${{s.active?"disabled":""}}>${{lang==="es"?"Iniciar":"Start"}}</button>
-          <button class="omega-btn omega-btn--red" onclick="act('${{esc(s.id)}}','stop')" ${{((!s.active && !(s.pids||[]).length)||disableSelf)?"disabled":""}}>${{lang==="es"?"Parar":"Stop"}}</button>
-          <button class="omega-btn omega-btn--ghost" onclick="act('${{esc(s.id)}}','restart')" ${{disableSelf}}>${{lang==="es"?"Reiniciar":"Restart"}}</button>
+          <button type="button" class="omega-btn omega-btn--green" data-id="${{esc(s.id)}}" data-action="start" ${{(s.active || isBusy)?"disabled":""}}>${{lang==="es"?"Iniciar":"Start"}}</button>
+          <button type="button" class="omega-btn omega-btn--red" data-id="${{esc(s.id)}}" data-action="stop" ${{((!s.active && !(s.pids||[]).length) || disableSelf || isBusy)?"disabled":""}}>${{lang==="es"?"Parar":"Stop"}}</button>
+          <button type="button" class="omega-btn omega-btn--ghost" data-id="${{esc(s.id)}}" data-action="restart" ${{(disableSelf || isBusy)?"disabled":""}}>${{lang==="es"?"Reiniciar":"Restart"}}</button>
         </div>
       </div>`;
     }}).join("");
-  }}).catch(() => {{}});
+  }}).catch(() => {{}}).finally(() => {{ isLoading = false; }});
 }}
 
-function act(id, action) {{
+function act(id, action, triggerBtn) {{
+  if (pendingIds.has(id)) return;
+  pendingIds.add(id);
+  const card = triggerBtn ? triggerBtn.closest(".omega-card") : null;
+  if (card) card.querySelectorAll("button[data-action]").forEach(b => b.disabled = true);
   OmegaUI.toast((lang === "es" ? "Ejecutando " : "Running ") + action + "...");
-  OmegaUI.apiFetch("api/services/" + encodeURIComponent(id) + "/" + action, {{method: "POST"}})
+  OmegaUI.apiFetch("api/services/" + encodeURIComponent(id) + "/" + encodeURIComponent(action), {{method: "POST", body: "{{}}"}})
     .then(res => {{
-      OmegaUI.toast(res.data.message || res.data.error || "Done");
+      OmegaUI.toast((res.data && (res.data.message || res.data.error)) || (lang === "es" ? "Completado" : "Done"));
+    }})
+    .catch(() => OmegaUI.toast(lang === "es" ? "Error de red" : "Network error"))
+    .finally(() => {{
+      pendingIds.delete(id);
       loadServices();
-    }}).catch(() => OmegaUI.toast(lang === "es" ? "Error de red" : "Network error"));
+    }});
 }}
+
+refreshBtn.addEventListener("click", loadServices);
+document.getElementById("grid").addEventListener("click", ev => {{
+  const btn = ev.target.closest("button[data-action]");
+  if (!btn || btn.disabled) return;
+  act(btn.dataset.id || "", btn.dataset.action || "", btn);
+}});
 
 loadServices();
-setInterval(loadServices, 8000);
+setInterval(() => {{ if (!document.hidden) loadServices(); }}, 8000);
+document.addEventListener("visibilitychange", () => {{ if (!document.hidden) loadServices(); }});
 </script>
 </body>
 </html>"""
@@ -449,7 +553,7 @@ class ServicesHandler(OmegaRequestHandler):
             return
 
         if path in ("/", "/index.html"):
-            self.send_html(200, _render_html(cfg))
+            send_panel_html(self, _render_html(cfg))
             return
 
         if path == "/api/services":

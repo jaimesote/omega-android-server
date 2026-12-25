@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import ipaddress
+import json
 import re
 import socket
 import subprocess
@@ -25,11 +26,17 @@ from omega_server.core.config import (
 from omega_server.core.i18n import normalize_lang
 from omega_server.core.network import detect_lan_network, is_private_lan_ip, validate_private_subnet
 from omega_server.core.server import OmegaRequestHandler
-from omega_server.core.web_panel import enforce_hub_auth, run_loopback_server, serve_shared_asset
+from omega_server.core.web_panel import (
+    enforce_hub_auth,
+    localized_panel_title,
+    run_loopback_server,
+    send_panel_html,
+    serve_shared_asset,
+)
 
 MAC_RE = re.compile(r"^([0-9A-Fa-f]{2}[:\-]){5}[0-9A-Fa-f]{2}$")
 NEIGH_LINE_RE = re.compile(
-    r"^(\d+\.\d+\.\d+\.\d+)\s+dev\s+(\S+)\s+lladdr\s+([0-9a-fA-F:]{17})\s+(\S+)"
+    r"^(\d+\.\d+\.\d+\.\d+)\s+dev\s+(\S+)\s+lladdr\s+([0-9a-fA-F:]{17})(?:\s+router)?\s+(\S+)"
 )
 
 
@@ -214,13 +221,15 @@ def scan_lan_devices(
 
 def _render_html(cfg: dict[str, Any]) -> str:
     lang = normalize_lang(cfg.get("language"))
-    server_name = html.escape(str(cfg.get("server_name") or "Omega Server"))
+    server_name_raw = str(cfg.get("server_name") or "Omega Server")
+    server_name_js = json.dumps(server_name_raw).replace("<", "\\u003c")
+    page_title = localized_panel_title(cfg, "LAN Network Watch", "Vigía de Red LAN")
     return f"""<!DOCTYPE html>
 <html lang="{lang}">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>{server_name} · LAN Network Watch</title>
+<title>{page_title}</title>
 <link rel="stylesheet" href="shared/theme.css">
 <style>
   .nw-summary{{display:flex;gap:10px;flex-wrap:wrap}}
@@ -234,9 +243,9 @@ def _render_html(cfg: dict[str, Any]) -> str:
 <div class="omega-container">
   <div class="omega-topbar">
     <a class="omega-back" href="/">← <span data-en="Back to Hub" data-es="Volver al Hub">Back to Hub</span></a>
-    <div class="omega-lang-switch">
-      <button id="lang-en" type="button" onclick="OmegaUI.setLang('en')">EN</button>
-      <button id="lang-es" type="button" onclick="OmegaUI.setLang('es')">ES</button>
+    <div class="omega-lang-switch" role="group" aria-label="Language">
+      <button id="lang-en" type="button">EN</button>
+      <button id="lang-es" type="button">ES</button>
     </div>
   </div>
   <header class="omega-header">
@@ -244,20 +253,28 @@ def _render_html(cfg: dict[str, Any]) -> str:
       <h1>👁️ <span data-en="LAN Network Watch" data-es="Vigía de Red LAN">LAN Network Watch</span></h1>
       <p data-en="RFC1918 local network inventory, ARP/neighbor table and unknown MAC detection" data-es="Inventario de red local RFC1918, tabla ARP/vecinos y detección de MACs desconocidas"></p>
     </div>
-    <button class="omega-btn" type="button" onclick="runScan(true)">🔎 <span data-en="Scan LAN" data-es="Escanear LAN">Scan LAN</span></button>
+    <button id="scanBtn" class="omega-btn" type="button">🔎 <span data-en="Scan LAN" data-es="Escanear LAN">Scan LAN</span></button>
   </header>
 
-  <section class="omega-card">
-    <div id="summary" class="nw-summary"></div>
-    <div id="devicesList" style="display:flex;flex-direction:column;gap:10px"></div>
-  </section>
+  <main class="omega-main">
+    <section class="omega-card">
+      <div id="summary" class="nw-summary"></div>
+      <div id="devicesList" style="display:flex;flex-direction:column;gap:10px"></div>
+    </section>
+  </main>
 </div>
 <script src="shared/common.js"></script>
 <script>
 const lang = OmegaUI.getLang("{lang}");
+const SERVER_NAME = {server_name_js};
+document.documentElement.lang = lang;
+document.title = SERVER_NAME + " · " + (lang === "es" ? "Vigía de Red LAN" : "LAN Network Watch");
 document.getElementById("lang-" + lang).classList.add("active");
+document.getElementById("lang-en").addEventListener("click", () => OmegaUI.setLang("en"));
+document.getElementById("lang-es").addEventListener("click", () => OmegaUI.setLang("es"));
 document.querySelectorAll("[data-en]").forEach(el => el.textContent = el.getAttribute("data-" + lang));
 function esc(s){{return String(s||"").replace(/[&<>"']/g,m=>({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}}[m]));}}
+const NET_ERR = lang === "es" ? "Error de red" : "Network error";
 
 function renderScan(d) {{
   const na = lang === "es" ? "No disponible" : "Not available";
@@ -288,30 +305,71 @@ function renderScan(d) {{
       </div>
       <div class="nw-controls">
         ${{dev.trusted
-          ? `<button class="omega-btn omega-btn--ghost" onclick="setTrust('${{esc(dev.mac)}}', false, '')">${{lang==="es"?"Marcar desconocido":"Untrust"}}</button>`
-          : `<button class="omega-btn omega-btn--green" onclick="trustPrompt('${{esc(dev.mac)}}', '${{esc(dev.label || dev.ip)}}')">${{lang==="es"?"Confiar / Etiquetar":"Trust / Label"}}</button>`}}
+          ? `<button type="button" class="omega-btn omega-btn--ghost" data-action="untrust" data-mac="${{esc(dev.mac)}}">${{lang==="es"?"Marcar desconocido":"Untrust"}}</button>`
+          : `<button type="button" class="omega-btn omega-btn--green" data-action="trust" data-mac="${{esc(dev.mac)}}" data-label="${{esc(dev.label || dev.ip)}}">${{lang==="es"?"Confiar / Etiquetar":"Trust / Label"}}</button>`}}
       </div>
     </div>`;
   }}).join("");
 }}
 
 function loadScan() {{
-  OmegaUI.apiFetch("api/devices").then(r => {{ if (r.ok) renderScan(r.data); }});
+  OmegaUI.apiFetch("api/devices").then(r => {{
+    if (!r.ok) {{
+      OmegaUI.toast((r.data && r.data.error) || NET_ERR);
+      return;
+    }}
+    renderScan(r.data);
+  }}).catch(() => OmegaUI.toast(NET_ERR));
 }}
+
 function runScan(active) {{
+  const btn = document.getElementById("scanBtn");
+  btn.disabled = true;
   OmegaUI.toast(lang === "es" ? "Escaneando red local..." : "Scanning local network...");
   OmegaUI.apiFetch("api/scan", {{method: "POST", body: JSON.stringify({{active_sweep: !!active}})}})
-    .then(r => {{ if (r.ok) {{ renderScan(r.data); OmegaUI.toast(lang==="es"?"Escaneo completado":"Scan completed"); }} }});
+    .then(r => {{
+      if (r.ok) {{
+        renderScan(r.data);
+        OmegaUI.toast(lang === "es" ? "Escaneo completado" : "Scan completed");
+      }} else {{
+        OmegaUI.toast((r.data && r.data.error) || (lang === "es" ? "Error al escanear" : "Scan failed"));
+      }}
+    }})
+    .catch(() => OmegaUI.toast(NET_ERR))
+    .finally(() => {{ btn.disabled = false; }});
 }}
+
 function trustPrompt(mac, fallback) {{
   const label = window.prompt(lang === "es" ? "Etiqueta para este dispositivo:" : "Label for this device:", fallback || "");
   if (label === null) return;
   setTrust(mac, true, label);
 }}
+
 function setTrust(mac, trusted, label) {{
   OmegaUI.apiFetch("api/devices/trust", {{method: "POST", body: JSON.stringify({{mac, trusted, label}})}})
-    .then(r => {{ if (r.ok) {{ OmegaUI.toast(lang==="es"?"Actualizado":"Updated"); loadScan(); }} }});
+    .then(r => {{
+      if (r.ok) {{
+        OmegaUI.toast(lang === "es" ? "Actualizado" : "Updated");
+        loadScan();
+      }} else {{
+        OmegaUI.toast((r.data && r.data.error) || (lang === "es" ? "Error al actualizar" : "Update failed"));
+      }}
+    }})
+    .catch(() => OmegaUI.toast(NET_ERR));
 }}
+
+document.getElementById("scanBtn").addEventListener("click", () => runScan(true));
+document.getElementById("devicesList").addEventListener("click", ev => {{
+  const btn = ev.target.closest("button[data-action]");
+  if (!btn) return;
+  const mac = btn.dataset.mac || "";
+  if (btn.dataset.action === "untrust") {{
+    setTrust(mac, false, "");
+  }} else if (btn.dataset.action === "trust") {{
+    trustPrompt(mac, btn.dataset.label || "");
+  }}
+}});
+
 loadScan();
 </script>
 </body>
@@ -334,7 +392,7 @@ class NetwatchHandler(OmegaRequestHandler):
         if not enforce_hub_auth(self, paths=paths, is_api=path.startswith("/api/")):
             return
         if path in ("/", "/index.html"):
-            self.send_html(200, _render_html(cfg))
+            send_panel_html(self, _render_html(cfg))
             return
         if path == "/api/devices":
             self.send_json(200, scan_lan_devices(cfg, paths, active_sweep=False))

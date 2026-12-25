@@ -19,7 +19,6 @@ from omega_server.core.config import load_config, resolve_paths, save_config, wr
 from omega_server.modules.adguard import (
     adguard_status,
     adguard_yaml_backup_path,
-    adguard_yaml_path,
     init_adguard_config,
     probe_dns_udp,
     restore_adguard_backup,
@@ -322,9 +321,15 @@ sys.exit(2)
             sub2 = subprocess.run([sys.executable, str(REPO_ROOT / "bin/omega-ctl"), "watch", "cpu"], env=env, capture_output=True, text=True, check=True)
             import json
             j1, j2 = json.loads(sub1.stdout)["cpu"], json.loads(sub2.stdout)["cpu"]
-            self.assertTrue(j1["cpu_available"], j1)
-            self.assertTrue(j2["cpu_available"], j2)
-            self.assertEqual(j2["sample_mode"], "persisted_delta")
+            if os.access("/proc/stat", os.R_OK):
+                self.assertTrue(j1["cpu_available"], j1)
+                self.assertTrue(j2["cpu_available"], j2)
+                self.assertEqual(j2["sample_mode"], "persisted_delta")
+            else:
+                self.assertFalse(j1["cpu_available"], j1)
+                self.assertEqual(j1["sample_mode"], "unavailable")
+                self.assertFalse(j2["cpu_available"], j2)
+                self.assertEqual(j2["sample_mode"], "unavailable")
 
     # --- Finding #8: Hosts slug collision prevention & separate edit ---
     def test_f8_hosts_unique_slugs_and_no_silent_overwrite(self) -> None:
@@ -426,8 +431,8 @@ sys.exit(2)
         from omega_server.modules.speedtest import _render_html as sp_html
         from omega_server.modules.wireguard import _render_html as wg_html
 
-        cfg = load_config(_tmp_paths(tempfile.gettempdir()))
         with tempfile.TemporaryDirectory() as tmp:
+            cfg = load_config(_tmp_paths(tmp))
             for name, html_txt in (
                 ("hub", render_hub_index(cfg)),
                 ("services", srv_html(cfg)),

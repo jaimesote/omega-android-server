@@ -1,6 +1,7 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "interface": "wg0",
+  "apply_to_interface": false,
   "endpoint": "vpn.example.com:51820",
   "server_public_key": "",
   "subnet": "10.66.66.0/24",

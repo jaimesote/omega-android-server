@@ -29,7 +29,7 @@ def _compute_persisted_cpu_sample(
     """
     total, idle, src = stat_reader()
     if total is None or idle is None:
-        return {"available": False, "usage_pct": None, "source": src}, None
+        return {"available": False, "usage_pct": None, "source": src, "sample_mode": "unavailable"}, None
 
     epoch_val, epoch_src = epoch_reader()
     boot_epoch = f"{epoch_src}:{epoch_val}" if epoch_val else ""

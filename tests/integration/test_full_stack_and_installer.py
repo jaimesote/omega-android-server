@@ -19,6 +19,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from installer.checks import _can_bind_udp_port
 from omega_server.core.auth import HUB_COOKIE_NAME, HUB_HEADER
 from omega_server.core.network import find_free_port
 
@@ -102,11 +103,15 @@ class TestFullStackM3M4M5Isolated(unittest.TestCase):
                 "OMEGA_STATE_DIR": str(home / ".local" / "state" / "omega-server"),
             }
 
-            p_hub = find_free_port(21443, host="127.0.0.1")
-            p_ag_https = find_free_port(21444, host="127.0.0.1", reserved={p_hub})
+            p_base = find_free_port(21400, host="127.0.0.1")
+            p_hub = find_free_port(p_base, host="127.0.0.1")
+            p_ag_https = find_free_port(p_hub + 1, host="127.0.0.1", reserved={p_hub})
+            p_dns = 15435
+            while p_dns in (p_hub, p_ag_https, 5353) or not _can_bind_udp_port(p_dns, "127.0.0.1"):
+                p_dns += 1
 
             try:
-                # 1. Run real install.sh non-interactively with full profile + autostart + start
+                # 1. Run real install.sh non-interactively with full profile + isolated port base + autostart + start
                 inst = subprocess.run(
                     [
                         "bash",
@@ -115,9 +120,10 @@ class TestFullStackM3M4M5Isolated(unittest.TestCase):
                         "--lang", "es",
                         "--profile", "full",
                         "--lan-ip", "127.0.0.1",
+                        "--port-base", str(p_ag_https + 1),
                         "--hub-port", str(p_hub),
                         "--adguard-https-port", str(p_ag_https),
-                        "--adguard-dns-port", "5335",
+                        "--adguard-dns-port", str(p_dns),
                         "--engine", "python_tls",
                         "--pin", "842916",
                         "--setup-autostart",
@@ -243,17 +249,35 @@ class TestFullStackM3M4M5Isolated(unittest.TestCase):
                 )
                 self.assertEqual(st_mis, 421)
 
-                # Correct distinct hostname (SNI + Host: adguard.omega.local) -> 200 status JSON
-                st_ok, body_ok = _raw_https_with_sni(
+                # Correct distinct hostname (SNI + Host: adguard.omega.local) when binary is stopped:
+                # [H-4] MUST return 503 bilingual HTML (NOT unauthenticated JSON leaking paths/PIDs)
+                st_unavail, body_unavail = _raw_https_with_sni(
                     "127.0.0.1", p_ag_https,
                     server_hostname="adguard.omega.local",
                     host_header="adguard.omega.local",
                     path="/omega-adguard-status",
                     cafile=ag_cert,
                 )
-                self.assertEqual(st_ok, 200)
-                ag_st = json.loads(body_ok)
-                self.assertEqual(ag_st["dns_port"], 5335)
+                self.assertEqual(st_unavail, 503)
+                body_text = body_unavail.decode("utf-8", errors="replace")
+                self.assertIn("<!DOCTYPE html>", body_text)
+                self.assertIn("AdGuard Home no disponible", body_text)
+                self.assertNotIn("binary_path", body_text)
+                self.assertNotIn("binary_pids", body_text)
+                with self.assertRaises(ValueError):
+                    json.loads(body_text)
+
+                # Verify AdGuard DNS port via local CLI diagnostics (omega-ctl adguard-status)
+                ag_cli = subprocess.run(
+                    [sys.executable, str(CTL), "adguard-status"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=15,
+                )
+                ag_st = json.loads(ag_cli.stdout)
+                self.assertEqual(ag_st["dns_port"], p_dns)
 
                 # Verify AdGuard proxy strips Hub cookie & X-Omega-Hub when forwarding to loopback backend
                 lb_port = inst_data["ports"]["adguard_admin_loopback"]
@@ -316,7 +340,13 @@ class TestFullStackM3M4M5Isolated(unittest.TestCase):
                 self.assertFalse((home / ".local" / "share" / "omega-server").exists())
                 self.assertFalse((home / ".local" / "state" / "omega-server").exists())
             finally:
-                subprocess.run([sys.executable, str(CTL), "stop", "--no-manual-mark"], env=env, capture_output=True, text=True)
+                stop_proc = subprocess.run(
+                    [sys.executable, str(CTL), "stop", "--no-manual-mark", "--verify-clean"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(stop_proc.returncode, 0, f"stop --verify-clean failed:\n{stop_proc.stdout}\n{stop_proc.stderr}")
 
 
 if __name__ == "__main__":

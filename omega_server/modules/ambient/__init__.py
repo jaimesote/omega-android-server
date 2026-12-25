@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import json
 import mimetypes
 import re
 import shutil
@@ -18,7 +19,13 @@ from omega_server.core.auth import expected_hub_origin, hub_origin_ok
 from omega_server.core.config import OmegaPaths, load_config, resolve_paths
 from omega_server.core.i18n import normalize_lang
 from omega_server.core.server import OmegaRequestHandler
-from omega_server.core.web_panel import enforce_hub_auth, run_loopback_server, serve_shared_asset
+from omega_server.core.web_panel import (
+    enforce_hub_auth,
+    localized_panel_title,
+    run_loopback_server,
+    send_panel_html,
+    serve_shared_asset,
+)
 
 ALLOWED_EXTS = frozenset({".mp3", ".ogg", ".wav", ".flac", ".m4a", ".opus"})
 SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9._ -]{1,128}$")
@@ -63,6 +70,8 @@ def parse_byte_range(range_header: str | None, total_size: int) -> tuple[int, in
 _PLAYER_LOCK = threading.Lock()
 _PLAYER_STATE: dict[str, Any] = {
     "proc": None,
+    "backend": None,
+    "termux_playing": False,
     "track": None,
     "volume": 70,
     "started_at": None,
@@ -125,13 +134,89 @@ def _stop_server_playback_locked() -> None:
                 proc.kill()
             except Exception:
                 pass
-    _PLAYER_STATE.update({"proc": None, "track": None, "started_at": None, "stop_at": None, "timer": None})
+    if _PLAYER_STATE.get("backend") == "termux-media-player" or _PLAYER_STATE.get("termux_playing"):
+        tmp_bin = shutil.which("termux-media-player")
+        if tmp_bin:
+            try:
+                subprocess.run(
+                    [tmp_bin, "stop"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+    _PLAYER_STATE.update({
+        "proc": None,
+        "backend": None,
+        "termux_playing": False,
+        "track": None,
+        "started_at": None,
+        "stop_at": None,
+        "timer": None,
+    })
+
+
+def _playback_status_locked() -> dict[str, Any]:
+    backend = detect_audio_backend()
+    active_backend = _PLAYER_STATE.get("backend")
+    if active_backend == "termux-media-player":
+        playing = False
+        tmp_bin = shutil.which("termux-media-player")
+        if tmp_bin:
+            try:
+                info = subprocess.run(
+                    [tmp_bin, "info"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                )
+                out_l = (info.stdout or "").lower()
+                if info.returncode == 0 and "status: playing" in out_l:
+                    playing = True
+                elif info.returncode == 0 and ("no track" in out_l or "stopped" in out_l):
+                    playing = False
+                else:
+                    playing = bool(_PLAYER_STATE.get("termux_playing"))
+            except (OSError, subprocess.SubprocessError):
+                playing = bool(_PLAYER_STATE.get("termux_playing"))
+        if not playing:
+            _PLAYER_STATE.update({
+                "proc": None,
+                "backend": None,
+                "termux_playing": False,
+                "track": None,
+                "started_at": None,
+                "stop_at": None,
+            })
+    else:
+        proc = _PLAYER_STATE.get("proc")
+        playing = proc is not None and proc.poll() is None
+        if not playing and proc is not None:
+            _PLAYER_STATE.update({
+                "proc": None,
+                "backend": None,
+                "termux_playing": False,
+                "track": None,
+                "started_at": None,
+                "stop_at": None,
+            })
+    return {
+        "server_backend_available": backend is not None,
+        "server_backend": backend,
+        "playing": playing,
+        "track": _PLAYER_STATE.get("track") if playing else None,
+        "volume": _PLAYER_STATE.get("volume", 70),
+        "stop_at": _PLAYER_STATE.get("stop_at") if playing else None,
+    }
 
 
 def stop_server_playback() -> dict[str, Any]:
     with _PLAYER_LOCK:
         _stop_server_playback_locked()
-        return playback_status()
+        return _playback_status_locked()
 
 
 def start_server_playback(
@@ -150,19 +235,34 @@ def start_server_playback(
     vol = max(0, min(100, int(volume)))
     mins = max(0, min(480, int(timer_minutes)))
 
-    if backend == "mpv":
-        cmd = [backend, "--no-video", "--loop=inf", f"--volume={vol}", str(target)]
-    elif backend == "ffplay":
-        cmd = [backend, "-nodisp", "-loop", "0", "-volume", str(vol), "-loglevel", "quiet", str(target)]
-    else:
-        cmd = [backend, "play", str(target)]
-
     with _PLAYER_LOCK:
         _stop_server_playback_locked()
-        try:
-            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except OSError as exc:
-            return False, str(exc)
+        proc: subprocess.Popen | None = None
+        termux_playing = False
+        if backend == "termux-media-player":
+            try:
+                res = subprocess.run(
+                    [backend, "play", str(target)],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                return False, str(exc)
+            if res.returncode != 0:
+                return False, (res.stderr or res.stdout or f"termux-media-player exited {res.returncode}").strip()
+            termux_playing = True
+        else:
+            if backend == "mpv":
+                cmd = [backend, "--no-video", "--loop=inf", f"--volume={vol}", str(target)]
+            else:
+                cmd = [backend, "-nodisp", "-loop", "0", "-volume", str(vol), "-loglevel", "quiet", str(target)]
+            try:
+                proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except OSError as exc:
+                return False, str(exc)
+
         now = time.time()
         stop_at = now + mins * 60 if mins > 0 else None
         timer_obj = None
@@ -172,6 +272,8 @@ def start_server_playback(
             timer_obj.start()
         _PLAYER_STATE.update({
             "proc": proc,
+            "backend": backend,
+            "termux_playing": termux_playing,
             "track": target.name,
             "volume": vol,
             "started_at": int(now),
@@ -182,30 +284,21 @@ def start_server_playback(
 
 
 def playback_status() -> dict[str, Any]:
-    backend = detect_audio_backend()
-    proc = _PLAYER_STATE.get("proc")
-    playing = proc is not None and proc.poll() is None
-    if not playing and proc is not None:
-        _PLAYER_STATE.update({"proc": None, "track": None, "started_at": None, "stop_at": None})
-    return {
-        "server_backend_available": backend is not None,
-        "server_backend": backend,
-        "playing": playing,
-        "track": _PLAYER_STATE.get("track") if playing else None,
-        "volume": _PLAYER_STATE.get("volume", 70),
-        "stop_at": _PLAYER_STATE.get("stop_at") if playing else None,
-    }
+    with _PLAYER_LOCK:
+        return _playback_status_locked()
 
 
 def _render_html(cfg: dict[str, Any]) -> str:
     lang = normalize_lang(cfg.get("language"))
-    server_name = html.escape(str(cfg.get("server_name") or "Omega Server"))
+    server_name_raw = str(cfg.get("server_name") or "Omega Server")
+    server_name_js = json.dumps(server_name_raw).replace("<", "\\u003c")
+    page_title = localized_panel_title(cfg, "Ambient Audio Player", "Audio Ambiental")
     return f"""<!DOCTYPE html>
 <html lang="{lang}">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>{server_name} · Ambient Audio</title>
+<title>{page_title}</title>
 <link rel="stylesheet" href="shared/theme.css">
 <style>
   .trk-row{{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding:12px;border:1px solid var(--omega-border);border-radius:10px;background:rgba(255,255,255,.015)}}
@@ -215,9 +308,9 @@ def _render_html(cfg: dict[str, Any]) -> str:
 <div class="omega-container">
   <div class="omega-topbar">
     <a class="omega-back" href="/">← <span data-en="Back to Hub" data-es="Volver al Hub">Back to Hub</span></a>
-    <div class="omega-lang-switch">
-      <button id="lang-en" type="button" onclick="OmegaUI.setLang('en')">EN</button>
-      <button id="lang-es" type="button" onclick="OmegaUI.setLang('es')">ES</button>
+    <div class="omega-lang-switch" role="group" aria-label="Language">
+      <button id="lang-en" type="button">EN</button>
+      <button id="lang-es" type="button">ES</button>
     </div>
   </div>
   <header class="omega-header">
@@ -228,32 +321,89 @@ def _render_html(cfg: dict[str, Any]) -> str:
     <span id="srvAudioBadge" class="omega-badge omega-badge--muted">...</span>
   </header>
 
-  <section class="omega-card">
-    <div class="omega-card-header"><strong data-en="Browser Player" data-es="Reproductor en navegador">Browser Player</strong></div>
-    <audio id="browserAudio" controls loop style="width:100%"></audio>
-    <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;font-size:.82rem;color:var(--omega-text-muted)">
-      <span data-en="Sleep timer (minutes):" data-es="Temporizador (minutos):">Sleep timer:</span>
-      <select id="timerSel" class="omega-input" style="max-width:130px"><option value="0">Off</option><option value="15">15 min</option><option value="30">30 min</option><option value="60">60 min</option></select>
-      <button class="omega-btn omega-btn--red" type="button" onclick="stopServer()">⏹ <span data-en="Stop Server Audio" data-es="Parar audio servidor">Stop Server</span></button>
-    </div>
-  </section>
+  <main class="omega-main">
+    <section class="omega-card">
+      <div class="omega-card-header">
+        <strong data-en="Browser Player" data-es="Reproductor en navegador">Browser Player</strong>
+        <span id="timerCountdown" class="omega-badge omega-badge--blue" hidden aria-live="polite"></span>
+      </div>
+      <audio id="browserAudio" controls loop style="width:100%"></audio>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;font-size:.82rem;color:var(--omega-text-muted)">
+        <label for="timerSel" data-en="Sleep timer (minutes):" data-es="Temporizador (minutos):">Sleep timer (minutes):</label>
+        <select id="timerSel" class="omega-input" style="max-width:150px">
+          <option value="0" data-en="Off" data-es="Desactivado">Off</option>
+          <option value="15">15 min</option>
+          <option value="30">30 min</option>
+          <option value="60">60 min</option>
+        </select>
+        <button id="stopServerBtn" class="omega-btn omega-btn--red" type="button" disabled>⏹ <span data-en="Stop Server Audio" data-es="Parar audio servidor">Stop Server Audio</span></button>
+      </div>
+    </section>
 
-  <section class="omega-card">
-    <div class="omega-card-header"><strong data-en="Local Tracks" data-es="Pistas locales">Local Tracks</strong></div>
-    <div id="tracksBox" style="display:flex;flex-direction:column;gap:10px"></div>
-  </section>
+    <section class="omega-card">
+      <div class="omega-card-header"><strong data-en="Local Tracks" data-es="Pistas locales">Local Tracks</strong></div>
+      <div id="tracksBox" style="display:flex;flex-direction:column;gap:10px"></div>
+    </section>
+  </main>
 </div>
 <script src="shared/common.js"></script>
 <script>
 const lang = OmegaUI.getLang("{lang}");
+const SERVER_NAME = {server_name_js};
+const NET_ERR = lang === "es" ? "Error de red" : "Network error";
+document.documentElement.lang = lang;
+document.title = SERVER_NAME + " · " + (lang === "es" ? "Audio Ambiental" : "Ambient Audio Player");
 document.getElementById("lang-" + lang).classList.add("active");
+document.getElementById("lang-en").addEventListener("click", () => OmegaUI.setLang("en"));
+document.getElementById("lang-es").addEventListener("click", () => OmegaUI.setLang("es"));
 document.querySelectorAll("[data-en]").forEach(el => el.textContent = el.getAttribute("data-" + lang));
 function esc(s){{return String(s||"").replace(/[&<>"']/g,m=>({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}}[m]));}}
 
+const audioEl = document.getElementById("browserAudio");
+const countdownEl = document.getElementById("timerCountdown");
+const stopServerBtn = document.getElementById("stopServerBtn");
 let browserTimer = null;
+let countdownIv = null;
+let browserStopAt = 0;
+
+function clearBrowserTimer() {{
+  if (browserTimer) {{ clearTimeout(browserTimer); browserTimer = null; }}
+  if (countdownIv) {{ clearInterval(countdownIv); countdownIv = null; }}
+  browserStopAt = 0;
+  countdownEl.hidden = true;
+  countdownEl.textContent = "";
+}}
+
+function updateCountdown() {{
+  if (!browserStopAt) {{ clearBrowserTimer(); return; }}
+  const remSec = Math.max(0, Math.ceil((browserStopAt - Date.now()) / 1000));
+  if (remSec <= 0) {{
+    audioEl.pause();
+    clearBrowserTimer();
+    OmegaUI.toast(lang === "es" ? "Temporizador finalizado" : "Sleep timer finished");
+    return;
+  }}
+  const m = Math.floor(remSec / 60);
+  const s = remSec % 60;
+  const prefix = lang === "es" ? "Temporizador" : "Sleep timer";
+  countdownEl.textContent = `⏱️ ${{prefix}}: ${{String(m).padStart(2, "0")}}:${{String(s).padStart(2, "0")}}`;
+  countdownEl.hidden = false;
+}}
+
+audioEl.addEventListener("error", () => {{
+  clearBrowserTimer();
+  OmegaUI.toast(lang === "es" ? "No se pudo reproducir la pista en el navegador" : "Failed to play track in browser");
+}});
+audioEl.addEventListener("pause", () => {{
+  if (audioEl.paused) clearBrowserTimer();
+}});
+
 function loadAmbient() {{
   OmegaUI.apiFetch("api/tracks").then(r => {{
-    if (!r.ok) return;
+    if (!r.ok) {{
+      OmegaUI.toast((r.data && r.data.error) || NET_ERR);
+      return;
+    }}
     const d = r.data;
     const st = d.playback || {{}};
     const badge = document.getElementById("srvAudioBadge");
@@ -266,6 +416,8 @@ function loadAmbient() {{
       badge.className = "omega-badge omega-badge--muted";
       badge.textContent = lang==="es" ? "Altavoz servidor: No disponible" : "Server speaker: Not available";
     }}
+    stopServerBtn.disabled = !(st.server_backend_available && st.playing);
+
     const box = document.getElementById("tracksBox");
     const tracks = d.tracks || [];
     if (!tracks.length) {{
@@ -275,32 +427,56 @@ function loadAmbient() {{
     box.innerHTML = tracks.map(t => `<div class="trk-row">
       <div><strong>🎵 ${{esc(t.name)}}</strong> <small style="color:var(--omega-text-muted)">(${{(t.size_bytes/1024).toFixed(1)}} KB)</small></div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
-        <button class="omega-btn" onclick="playBrowser('${{esc(t.name)}}')">▶ ${{lang==="es"?"Navegador":"Browser"}}</button>
-        <button class="omega-btn omega-btn--green" onclick="playServer('${{esc(t.name)}}')" ${{st.server_backend_available?"":"disabled"}}>🔊 ${{lang==="es"?"Servidor":"Server"}}</button>
+        <button type="button" class="omega-btn" data-action="browser" data-track="${{esc(t.name)}}">▶ ${{lang==="es"?"Navegador":"Browser"}}</button>
+        <button type="button" class="omega-btn omega-btn--green" data-action="server" data-track="${{esc(t.name)}}" ${{st.server_backend_available?"":"disabled"}}>🔊 ${{lang==="es"?"Servidor":"Server"}}</button>
       </div>
     </div>`).join("");
-  }});
+  }}).catch(() => OmegaUI.toast(NET_ERR));
 }}
 
 function playBrowser(name) {{
-  const el = document.getElementById("browserAudio");
-  el.src = "api/stream/" + encodeURIComponent(name);
-  el.play().catch(() => {{}});
-  if (browserTimer) clearTimeout(browserTimer);
+  clearBrowserTimer();
+  audioEl.src = "api/stream/" + encodeURIComponent(name);
+  audioEl.play().catch(() => {{
+    OmegaUI.toast(lang === "es" ? "El navegador bloqueó la reproducción automática" : "Browser blocked audio playback");
+  }});
   const mins = Number(document.getElementById("timerSel").value || 0);
-  if (mins > 0) browserTimer = setTimeout(() => el.pause(), mins * 60000);
+  if (mins > 0) {{
+    browserStopAt = Date.now() + mins * 60000;
+    updateCountdown();
+    countdownIv = setInterval(updateCountdown, 1000);
+    browserTimer = setTimeout(updateCountdown, mins * 60000 + 250);
+  }}
 }}
 
 function playServer(name) {{
   const mins = Number(document.getElementById("timerSel").value || 0);
   OmegaUI.apiFetch("api/play", {{method: "POST", body: JSON.stringify({{track: name, timer_minutes: mins}})}})
-    .then(r => {{ OmegaUI.toast(r.data.message || r.data.error || "Done"); loadAmbient(); }});
+    .then(r => {{
+      OmegaUI.toast((r.data && (r.data.message || r.data.error)) || (r.ok ? "Playing" : "Error"));
+      loadAmbient();
+    }})
+    .catch(() => OmegaUI.toast(NET_ERR));
 }}
 
 function stopServer() {{
   OmegaUI.apiFetch("api/stop", {{method: "POST", body: "{{}}"}})
-    .then(() => {{ OmegaUI.toast(lang==="es"?"Audio detenido":"Audio stopped"); loadAmbient(); }});
+    .then(r => {{
+      if (r.ok) OmegaUI.toast(lang==="es"?"Audio detenido":"Audio stopped");
+      else OmegaUI.toast((r.data && r.data.error) || "Error");
+      loadAmbient();
+    }})
+    .catch(() => OmegaUI.toast(NET_ERR));
 }}
+
+stopServerBtn.addEventListener("click", stopServer);
+document.getElementById("tracksBox").addEventListener("click", ev => {{
+  const btn = ev.target.closest("button[data-action]");
+  if (!btn || btn.disabled) return;
+  const track = btn.dataset.track || "";
+  if (btn.dataset.action === "browser") playBrowser(track);
+  else if (btn.dataset.action === "server") playServer(track);
+}});
 
 loadAmbient();
 </script>
@@ -386,7 +562,7 @@ class AmbientHandler(OmegaRequestHandler):
         if not enforce_hub_auth(self, paths=paths, is_api=path.startswith("/api/")):
             return
         if path in ("/", "/index.html"):
-            self.send_html(200, _render_html(cfg))
+            send_panel_html(self, _render_html(cfg))
             return
         if path == "/api/tracks":
             self.send_json(200, {"tracks": list_tracks(paths), "playback": playback_status()})
@@ -415,11 +591,22 @@ class AmbientHandler(OmegaRequestHandler):
             if body is None:
                 self.send_json(status, {"error": err})
                 return
+            raw_vol = body.get("volume", 70)
+            raw_mins = body.get("timer_minutes", 0)
+            if isinstance(raw_vol, bool) or isinstance(raw_mins, bool):
+                self.send_json(400, {"error": "volume and timer_minutes must be integers."})
+                return
+            try:
+                vol_int = int(raw_vol)
+                mins_int = int(raw_mins)
+            except (TypeError, ValueError):
+                self.send_json(400, {"error": "volume and timer_minutes must be integers."})
+                return
             ok, msg = start_server_playback(
                 str(body.get("track") or ""),
                 paths=paths,
-                volume=int(body.get("volume", 70)),
-                timer_minutes=int(body.get("timer_minutes", 0)),
+                volume=vol_int,
+                timer_minutes=mins_int,
             )
             self.send_json(200 if ok else 400, {"ok": ok, "message": msg, "playback": playback_status()})
             return
@@ -433,7 +620,10 @@ class AmbientHandler(OmegaRequestHandler):
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     port = int(args[0]) if args and args[0].isdigit() else None
-    run_loopback_server(AmbientHandler, module_id="ambient", default_port=8098, port_override=port)
+    try:
+        run_loopback_server(AmbientHandler, module_id="ambient", default_port=8098, port_override=port)
+    finally:
+        stop_server_playback()
     return 0
 
 

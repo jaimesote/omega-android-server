@@ -42,6 +42,20 @@
     "telegram_bot": {
       "enabled": false,
       "allowed_user_ids": []
-    }
+    },
+    "watcher_energy": { "enabled": false, "interval_s": 5 },
+    "watcher_connectivity": { "enabled": false, "interval_s": 15 },
+    "watcher_network": { "enabled": false, "interval_s": 10 },
+    "watcher_public_ip": { "enabled": false, "interval_s": 300 },
+    "watcher_cpu": { "enabled": false, "interval_s": 30 },
+    "daily_report": { "enabled": false, "schedule": "30 12 * * *" }
+  },
+  "ops": {
+    "supervisor_enabled": true,
+    "cpu_panel_threshold_pct": 85.0,
+    "cpu_panel_streaks": 3,
+    "cpu_panel_max_kills_per_hour": 3,
+    "log_max_bytes": 5242880,
+    "log_keep_lines": 1000
   }
 }

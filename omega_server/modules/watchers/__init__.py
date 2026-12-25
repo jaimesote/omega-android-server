@@ -16,7 +16,13 @@ WATCHER_NAMES = (
 )
 
 
-def run_watcher_once(name: str, *, cfg: dict[str, Any] | None = None, paths: OmegaPaths | None = None) -> dict[str, Any]:
+def run_watcher_once(
+    name: str,
+    *,
+    cfg: dict[str, Any] | None = None,
+    paths: OmegaPaths | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
     """Execute one pass of a named watcher cleanly."""
     p = paths or resolve_paths()
     c = cfg if cfg is not None else load_config(p)
@@ -37,5 +43,5 @@ def run_watcher_once(name: str, *, cfg: dict[str, Any] | None = None, paths: Ome
         return run_once(cfg=c, paths=p)
     if name == "daily_report":
         from omega_server.modules.watchers.daily_report import run_once
-        return run_once(cfg=c, paths=p)
+        return run_once(cfg=c, paths=p, force=force)
     raise ValueError(f"Unknown watcher: {name!r}")

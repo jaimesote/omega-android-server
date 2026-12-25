@@ -181,7 +181,14 @@ def find_module_pids(
     return [(pid, st) for st, pid in sorted(found)]
 
 
-def find_binary_pids(binary_name: str, *, match_arg: str = "", proc_root: Path = Path("/proc")) -> list[tuple[int, int]]:
+def find_binary_pids(
+    binary_name: str,
+    *,
+    match_arg: str = "",
+    proc_root: Path = Path("/proc"),
+    uid: int | None = None,
+) -> list[tuple[int, int]]:
+    my_uid = os.getuid() if (uid is None and hasattr(os, "getuid")) else uid
     my_pid = os.getpid()
     found: list[tuple[int, int]] = []
     try:
@@ -195,6 +202,8 @@ def find_binary_pids(binary_name: str, *, match_arg: str = "", proc_root: Path =
         if pid == my_pid:
             continue
         try:
+            if my_uid is not None and entry.stat().st_uid != my_uid:
+                continue
             stat_txt = (entry / "stat").read_text(encoding="utf-8", errors="replace")
             rparen = stat_txt.rfind(")")
             if rparen < 0:

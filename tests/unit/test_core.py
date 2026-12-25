@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import socket
 import ssl
 import tempfile
@@ -104,6 +103,15 @@ class TestM1Core(unittest.TestCase):
             alt = find_free_port(busy_port, host="127.0.0.1")
             self.assertNotEqual(alt, busy_port)
 
+        # Even if a socket is bound with SO_REUSEADDR and not listening yet, strict probe & find_free_port skip it
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as holder:
+            holder.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            holder.bind(("127.0.0.1", 0))
+            bound_only_port = holder.getsockname()[1]
+            self.assertFalse(can_bind_port(bound_only_port, "127.0.0.1", reuse_addr=False))
+            alt2 = find_free_port(bound_only_port, host="127.0.0.1")
+            self.assertNotEqual(alt2, bound_only_port)
+
     def test_tls_san_certificate_strict_ssl_load(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -152,6 +160,8 @@ class TestM1Core(unittest.TestCase):
             caddy = render_caddyfile(cfg, p)
             self.assertIn("https://127.0.0.1:18443", caddy)
             self.assertIn("admin off", caddy)
+            self.assertIn("X-Frame-Options DENY", caddy)
+            self.assertNotIn("X-Frame-Options SAMEORIGIN", caddy)
             self.assertIn("request_header -X-Omega-Hub", caddy)
             self.assertIn("reverse_proxy 127.0.0.1:18080", caddy)
             self.assertIn("reverse_proxy 127.0.0.1:18090", caddy)

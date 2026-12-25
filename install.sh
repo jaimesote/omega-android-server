@@ -5,9 +5,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 if ! command -v python3 >/dev/null 2>&1; then
-  echo "ERROR: python3 (3.9+) is required." >&2
+  echo "ERROR: python3 (3.11+) is required." >&2
   if command -v pkg >/dev/null 2>&1; then
-    echo "In Termux, run: pkg update && pkg install -y python openssl" >&2
+    echo "In Termux, run: pkg update && pkg install -y python openssl-tool" >&2
   fi
   exit 1
 fi

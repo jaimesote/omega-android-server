@@ -66,10 +66,22 @@ def run_doctor(paths: OmegaPaths | None = None, *, config_only: bool = False) ->
     running_ids: list[str] = []
     stopped_ids: list[str] = []
     optional_unavailable: list[dict[str, str]] = []
+    duplicate_pids: dict[str, list[int]] = {}
 
     for srv in services:
         sid = srv["id"]
         op_state = srv.get("operational_state", "stopped")
+        pids = list(srv.get("pids") or [])
+        if sid == "adguard" and isinstance(srv.get("adguard"), dict):
+            # AdGuard in python_tls mode legitimately runs 1 proxy PID + 1 AdGuardHome binary PID
+            bin_pids = list((srv["adguard"].get("backend") or {}).get("pids") or [])
+            proxy_pids = [pid for pid in pids if pid not in set(bin_pids)]
+            has_dups = len(bin_pids) > 1 or len(proxy_pids) > 1
+        else:
+            has_dups = len(pids) > 1
+        if has_dups:
+            duplicate_pids[sid] = pids
+
         if srv["active"]:
             running_ids.append(sid)
             _add(f"service_{sid}", True, f"state={op_state} port={srv['port']} pids={srv['pids']} rss={srv['rss_mb']}MB", "info", "runtime")
@@ -85,8 +97,16 @@ def run_doctor(paths: OmegaPaths | None = None, *, config_only: bool = False) ->
             sev = "warn" if config_only else "error"
             _add(f"service_{sid}", False, f"state={op_state} port={srv['port']} pids={srv['pids']}", sev, "runtime")
 
+    _add(
+        "duplicate_pids",
+        len(duplicate_pids) == 0,
+        "none" if not duplicate_pids else f"duplicate PIDs: {duplicate_pids}",
+        "error",
+        "runtime",
+    )
+
     config_ok = all(c["ok"] for c in checks if c["category"] == "config" and c["severity"] == "error")
-    operational_ok = (len(stopped_ids) == 0) and (len(orphans) == 0)
+    operational_ok = (len(stopped_ids) == 0) and (len(orphans) == 0) and (len(duplicate_pids) == 0)
     overall_ok = config_ok if config_only else (config_ok and operational_ok)
 
     return {
@@ -100,6 +120,7 @@ def run_doctor(paths: OmegaPaths | None = None, *, config_only: bool = False) ->
             "stopped_or_failed": stopped_ids,
             "optional_unavailable": optional_unavailable,
             "orphans": orphans,
+            "duplicate_pids": duplicate_pids,
         },
         "capabilities": caps.to_dict(),
         "advisories": caps.advisories(),

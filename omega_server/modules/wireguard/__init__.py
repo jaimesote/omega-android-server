@@ -15,6 +15,7 @@ from __future__ import annotations
 import base64
 import html
 import ipaddress
+import json
 import os
 import re
 import shutil
@@ -38,12 +39,18 @@ from omega_server.core.i18n import normalize_lang
 from omega_server.core.network import validate_private_subnet
 from omega_server.core.qrcode_svg import make_qr_svg
 from omega_server.core.server import OmegaRequestHandler
-from omega_server.core.web_panel import enforce_hub_auth, run_loopback_server, serve_shared_asset
+from omega_server.core.web_panel import (
+    enforce_hub_auth,
+    localized_panel_title,
+    run_loopback_server,
+    send_panel_html,
+    serve_shared_asset,
+)
 
 PEER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
 WG_KEY_RE = re.compile(r"^[A-Za-z0-9+/]{42,43}=$")
 ENDPOINT_RE = re.compile(r"^[A-Za-z0-9._-]{1,253}:\d{1,5}$")
-IFACE_RE = re.compile(r"^[A-Za-z0-9_-]{1,15}$")
+IFACE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,14}$")
 
 DEFAULT_WG_STATE: dict[str, Any] = {
     "schema_version": 2,
@@ -149,8 +156,9 @@ def generate_wg_keypair() -> tuple[str, str, str]:
 def _next_peer_ip(store: dict[str, Any]) -> str:
     net = validate_private_subnet(str(store.get("subnet") or "10.66.66.0/24"))
     used = {str(p.get("address", "")).split("/")[0] for p in store.get("peers") or []}
-    hosts = list(net.hosts())
-    for host in hosts[1:]:
+    hosts_iter = net.hosts()
+    next(hosts_iter, None)  # Reserve first usable host (.1) for VPN server/gateway
+    for host in hosts_iter:
         cand = str(host)
         if cand not in used:
             return f"{cand}/32"
@@ -383,7 +391,14 @@ def create_peer(
     now = int(time.time())
     expires_at: int | None = None
     if is_guest:
-        hrs = max(1, min(720, int(ttl_hours or 24)))
+        raw_ttl = 24 if ttl_hours is None or ttl_hours == "" else ttl_hours
+        if isinstance(raw_ttl, bool):
+            raise ValueError("ttl_hours must be an integer between 1 and 720.")
+        try:
+            hrs = int(raw_ttl)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("ttl_hours must be an integer between 1 and 720.") from exc
+        hrs = max(1, min(720, hrs))
         expires_at = now + hrs * 3600
 
     apply_mode = bool(store.get("apply_to_interface", False))
@@ -518,19 +533,22 @@ def _public_peer_view(peer: dict[str, Any], live_map: dict[str, Any]) -> dict[st
 
 def _render_html(cfg: dict[str, Any]) -> str:
     lang = normalize_lang(cfg.get("language"))
-    server_name = html.escape(str(cfg.get("server_name") or "Omega Server"))
+    server_name_raw = str(cfg.get("server_name") or "Omega Server")
+    server_name_js = json.dumps(server_name_raw).replace("<", "\\u003c")
+    page_title = localized_panel_title(cfg, "WireGuard Manager", "Gestor WireGuard")
+    close_aria = "Cerrar QR" if lang == "es" else "Close QR"
     return f"""<!DOCTYPE html>
 <html lang="{lang}">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>{server_name} · WireGuard Manager</title>
+<title>{page_title}</title>
 <link rel="stylesheet" href="shared/theme.css">
 <style>
-  .form-grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px}}
-  label.fld{{display:flex;flex-direction:column;gap:4px;font-size:.78rem;color:var(--omega-text-muted)}}
+  label.fld{{display:flex;flex-direction:column;gap:4px;font-size:.78rem;color:var(--omega-text-muted);min-width:0}}
   .qr-box{{background:#fff;border-radius:12px;padding:12px;width:244px;height:244px;margin:0 auto;display:flex;align-items:center;justify-content:center}}
   .qr-box svg{{width:220px;height:220px;display:block}}
+  .qr-actions{{display:flex;gap:8px;flex-wrap:wrap;justify-content:center}}
   pre.conf-box{{background:var(--omega-surface-inset);border:1px solid var(--omega-border);border-radius:10px;padding:12px;overflow-x:auto;font-size:.78rem;color:#cbd5e1}}
 </style>
 </head>
@@ -538,9 +556,9 @@ def _render_html(cfg: dict[str, Any]) -> str:
 <div class="omega-container">
   <div class="omega-topbar">
     <a class="omega-back" href="/">← <span data-en="Back to Hub" data-es="Volver al Hub">Back to Hub</span></a>
-    <div class="omega-lang-switch">
-      <button id="lang-en" type="button" onclick="OmegaUI.setLang('en')">EN</button>
-      <button id="lang-es" type="button" onclick="OmegaUI.setLang('es')">ES</button>
+    <div class="omega-lang-switch" role="group" aria-label="Language">
+      <button id="lang-en" type="button">EN</button>
+      <button id="lang-es" type="button">ES</button>
     </div>
   </div>
   <header class="omega-header">
@@ -549,61 +567,92 @@ def _render_html(cfg: dict[str, Any]) -> str:
       <p data-en="Manage local client profiles & QR codes or reconcile against an authorized local wg interface" data-es="Gestiona perfiles locales y códigos QR o reconcilia con una interfaz local wg autorizada"></p>
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap">
-      <button class="omega-btn omega-btn--ghost" type="button" onclick="reconcileWg()">🔄 <span data-en="Reconcile" data-es="Reconciliar">Reconcile</span></button>
-      <button class="omega-btn omega-btn--ghost" type="button" onclick="sweepGuests()">🧹 <span data-en="Sweep Expired" data-es="Limpiar caducados">Sweep Expired</span></button>
+      <button id="reconcileBtn" class="omega-btn omega-btn--ghost" type="button">🔄 <span data-en="Reconcile" data-es="Reconciliar">Reconcile</span></button>
+      <button id="sweepBtn" class="omega-btn omega-btn--ghost" type="button">🧹 <span data-en="Sweep Expired" data-es="Limpiar caducados">Sweep Expired</span></button>
     </div>
   </header>
 
-  <section class="omega-card">
-    <div class="omega-card-header">
-      <strong data-en="Mode, Endpoint & Live Interface Status" data-es="Modo, Endpoint y Estado de Interfaz">Server Status</strong>
-      <div style="display:flex;gap:6px;flex-wrap:wrap">
-        <span id="wgModeBadge" class="omega-badge omega-badge--blue">...</span>
-        <span id="wgLiveBadge" class="omega-badge omega-badge--muted">...</span>
+  <main class="omega-main">
+    <section class="omega-card">
+      <div class="omega-card-header">
+        <strong data-en="Mode, Endpoint & Live Interface Status" data-es="Modo, Endpoint y Estado de Interfaz">Server Status</strong>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <span id="wgModeBadge" class="omega-badge omega-badge--blue">...</span>
+          <span id="wgLiveBadge" class="omega-badge omega-badge--muted">...</span>
+        </div>
       </div>
-    </div>
-    <p id="wgModeNote" style="font-size:.82rem;color:var(--omega-text-muted)"></p>
-    <form id="cfgForm" class="form-grid" onsubmit="saveSettings(event)">
-      <label class="fld"><span data-en="Public Endpoint (host:port)" data-es="Endpoint público (host:puerto)">Endpoint</span><input id="cEp" class="omega-input" placeholder="vpn.example.com:51820"></label>
-      <label class="fld"><span data-en="Server Public Key" data-es="Clave pública del servidor">Server Public Key</span><input id="cPub" class="omega-input" placeholder="base64...="></label>
-      <label class="fld"><span data-en="VPN Subnet" data-es="Subred VPN">VPN Subnet</span><input id="cSub" class="omega-input" placeholder="10.66.66.0/24"></label>
-      <label class="fld"><span>DNS</span><input id="cDns" class="omega-input" placeholder="10.66.66.1"></label>
-      <label class="fld"><span data-en="Management Mode" data-es="Modo de gestión">Mode</span>
-        <select id="cApply" class="omega-input">
-          <option value="false">Profile-only (JSON/QR) / Solo perfiles</option>
-          <option value="true">Local interface (wg set) / Interfaz local</option>
-        </select>
-      </label>
-      <div style="display:flex;align-items:flex-end"><button class="omega-btn" type="submit" style="width:100%" data-en="Save Settings" data-es="Guardar ajustes">Save Settings</button></div>
-    </form>
-  </section>
+      <p id="wgModeNote" style="font-size:.82rem;color:var(--omega-text-muted)"></p>
+      <form id="cfgForm" class="form-grid">
+        <label class="fld"><span data-en="Interface" data-es="Interfaz">Interface</span><input id="cIface" class="omega-input" placeholder="wg0" maxlength="15"></label>
+        <label class="fld"><span data-en="Public Endpoint (host:port)" data-es="Endpoint público (host:puerto)">Endpoint</span><input id="cEp" class="omega-input" placeholder="vpn.example.com:51820"></label>
+        <label class="fld"><span data-en="Server Public Key" data-es="Clave pública del servidor">Server Public Key</span><input id="cPub" class="omega-input" placeholder="base64...="></label>
+        <label class="fld"><span data-en="VPN Subnet" data-es="Subred VPN">VPN Subnet</span><input id="cSub" class="omega-input" placeholder="10.66.66.0/24"></label>
+        <label class="fld"><span>DNS</span><input id="cDns" class="omega-input" placeholder="10.66.66.1"></label>
+        <label class="fld"><span data-en="Management Mode" data-es="Modo de gestión">Mode</span>
+          <select id="cApply" class="omega-input">
+            <option value="false" data-en="Profile-only (JSON/QR)" data-es="Solo perfiles (JSON/QR)">Profile-only (JSON/QR)</option>
+            <option value="true" data-en="Local interface (wg set)" data-es="Interfaz local (wg set)">Local interface (wg set)</option>
+          </select>
+        </label>
+        <div style="display:flex;align-items:flex-end"><button class="omega-btn" type="submit" style="width:100%" data-en="Save Settings" data-es="Guardar ajustes">Save Settings</button></div>
+      </form>
+    </section>
 
-  <section class="omega-card">
-    <div class="omega-card-header"><strong data-en="Create Peer or Temporary Guest" data-es="Crear peer o invitado temporal">Create Peer</strong></div>
-    <form id="peerForm" class="form-grid" onsubmit="addPeer(event)">
-      <label class="fld"><span data-en="Peer Name" data-es="Nombre del peer">Peer Name</span><input id="pName" class="omega-input" required placeholder="phone-guest"></label>
-      <label class="fld"><span data-en="Type" data-es="Tipo">Type</span>
-        <select id="pType" class="omega-input"><option value="perm">Permanent / Permanente</option><option value="guest">Temporary Guest / Invitado</option></select>
-      </label>
-      <label class="fld"><span data-en="Guest TTL (hours)" data-es="Validez invitado (horas)">TTL (h)</span><input id="pTtl" class="omega-input" type="number" min="1" max="720" value="24"></label>
-      <div style="display:flex;align-items:flex-end"><button class="omega-btn omega-btn--green" type="submit" style="width:100%" data-en="Generate Peer & QR" data-es="Generar peer y QR">Generate Peer</button></div>
-    </form>
-  </section>
+    <section class="omega-card">
+      <div class="omega-card-header"><strong data-en="Create Peer or Temporary Guest" data-es="Crear peer o invitado temporal">Create Peer</strong></div>
+      <form id="peerForm" class="form-grid">
+        <label class="fld"><span data-en="Peer Name" data-es="Nombre del peer">Peer Name</span><input id="pName" class="omega-input" required placeholder="phone-guest"></label>
+        <label class="fld"><span data-en="Type" data-es="Tipo">Type</span>
+          <select id="pType" class="omega-input">
+            <option value="perm" data-en="Permanent" data-es="Permanente">Permanent</option>
+            <option value="guest" data-en="Temporary Guest" data-es="Invitado temporal">Temporary Guest</option>
+          </select>
+        </label>
+        <label class="fld"><span data-en="Guest TTL (hours)" data-es="Validez invitado (horas)">TTL (h)</span><input id="pTtl" class="omega-input" type="number" min="1" max="720" value="24"></label>
+        <div style="display:flex;align-items:flex-end"><button class="omega-btn omega-btn--green" type="submit" style="width:100%" data-en="Generate Peer & QR" data-es="Generar peer y QR">Generate Peer</button></div>
+      </form>
+    </section>
 
-  <section id="qrCard" class="omega-card" hidden>
-    <div class="omega-card-header"><strong id="qrTitle">QR</strong><button class="omega-btn omega-btn--ghost" type="button" onclick="document.getElementById('qrCard').hidden=true">✕</button></div>
-    <div id="qrSvgWrap" class="qr-box"></div>
-    <pre id="qrConf" class="conf-box"></pre>
-  </section>
+    <section id="qrCard" class="omega-card" hidden>
+      <div class="omega-card-header">
+        <strong id="qrTitle">QR</strong>
+        <button id="closeQrBtn" class="omega-btn omega-btn--ghost" type="button" aria-label="{html.escape(close_aria)}" title="{html.escape(close_aria)}">✕</button>
+      </div>
+      <div id="qrSvgWrap" class="qr-box"></div>
+      <div class="qr-actions">
+        <button id="copyConfBtn" class="omega-btn omega-btn--ghost" type="button">📋 <span data-en="Copy .conf" data-es="Copiar .conf">Copy .conf</span></button>
+        <button id="dlConfBtn" class="omega-btn" type="button">⬇️ <span data-en="Download .conf" data-es="Descargar .conf">Download .conf</span></button>
+      </div>
+      <pre id="qrConf" class="conf-box"></pre>
+    </section>
 
-  <div id="peersGrid" class="omega-grid"></div>
+    <div id="peersGrid" class="omega-grid"></div>
+  </main>
 </div>
 <script src="shared/common.js"></script>
 <script>
 const lang = OmegaUI.getLang("{lang}");
+const SERVER_NAME = {server_name_js};
+const NET_ERR = lang === "es" ? "Error de red" : "Network error";
+document.documentElement.lang = lang;
+document.title = SERVER_NAME + " · " + (lang === "es" ? "Gestor WireGuard" : "WireGuard Manager");
 document.getElementById("lang-" + lang).classList.add("active");
+document.getElementById("lang-en").addEventListener("click", () => OmegaUI.setLang("en"));
+document.getElementById("lang-es").addEventListener("click", () => OmegaUI.setLang("es"));
 document.querySelectorAll("[data-en]").forEach(el => el.textContent = el.getAttribute("data-" + lang));
+const closeQrBtn = document.getElementById("closeQrBtn");
+closeQrBtn.setAttribute("aria-label", lang === "es" ? "Cerrar QR" : "Close QR");
+closeQrBtn.title = lang === "es" ? "Cerrar QR" : "Close QR";
+
 function esc(s){{return String(s||"").replace(/[&<>"']/g,m=>({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}}[m]));}}
+
+function fmtBytes(n) {{
+  let v = Number(n || 0);
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let u = 0;
+  while (v >= 1024 && u < units.length - 1) {{ v /= 1024; u += 1; }}
+  return v.toFixed(u === 0 ? 0 : 1) + " " + units[u];
+}}
 
 function syncBadge(st) {{
   const map = {{
@@ -618,10 +667,17 @@ function syncBadge(st) {{
   return `<span class="omega-badge ${{pair[0]}}">${{esc(pair[1])}}</span>`;
 }}
 
+let activeConfName = "";
+let activeConfText = "";
+
 function loadWg() {{
   OmegaUI.apiFetch("api/peers").then(res => {{
-    if (!res.ok) return;
+    if (!res.ok) {{
+      OmegaUI.toast((res.data && res.data.error) || NET_ERR);
+      return;
+    }}
     const d = res.data;
+    document.getElementById("cIface").value = d.settings.interface || "wg0";
     document.getElementById("cEp").value = d.settings.endpoint || "";
     document.getElementById("cPub").value = d.settings.server_public_key || "";
     document.getElementById("cSub").value = d.settings.subnet || "10.66.66.0/24";
@@ -658,27 +714,38 @@ function loadWg() {{
       grid.innerHTML = `<div class="omega-card"><p style="color:var(--omega-text-muted)">${{lang==="es"?"No hay peers configurados todavía.":"No WireGuard peers configured yet."}}</p></div>`;
       return;
     }}
+    const delAria = lang === "es" ? "Eliminar peer" : "Delete peer";
     grid.innerHTML = peers.map(p => {{
       const kind = p.is_guest
         ? `<span class="omega-badge omega-badge--amber">${{lang==="es"?"Invitado":"Guest"}}</span>`
         : `<span class="omega-badge omega-badge--blue">${{lang==="es"?"Permanente":"Permanent"}}</span>`;
       const exp = p.expires_at ? new Date(p.expires_at * 1000).toLocaleString() : "—";
       const errHtml = p.last_sync_error ? `<div style="color:#f87171;font-size:.76rem">${{esc(p.last_sync_error)}}</div>` : "";
+      let liveHtml = "";
+      if (p.live) {{
+        const hs = p.live.latest_handshake > 0
+          ? new Date(p.live.latest_handshake * 1000).toLocaleString()
+          : (lang === "es" ? "Nunca" : "Never");
+        const rx = fmtBytes(p.live.rx_bytes);
+        const tx = fmtBytes(p.live.tx_bytes);
+        liveHtml = `<div style="margin-top:4px;color:var(--omega-text)">${{lang==="es"?"Último handshake":"Latest handshake"}}: <strong>${{esc(hs)}}</strong> · RX ${{esc(rx)}} / TX ${{esc(tx)}}</div>`;
+      }}
       return `<div class="omega-card">
         <div class="omega-card-header"><strong>🔑 ${{esc(p.name)}}</strong><span style="display:flex;gap:6px;flex-wrap:wrap">${{kind}}${{syncBadge(p.sync_state)}}</span></div>
         <div style="font-size:.8rem;color:var(--omega-text-muted)">
           <div>IP: <strong style="color:var(--omega-text)">${{esc(p.address)}}</strong></div>
           <div>PubKey: <code style="word-break:break-all">${{esc(p.public_key)}}</code></div>
           ${{p.is_guest ? `<div>${{lang==="es"?"Caduca":"Expires"}}: ${{esc(exp)}}</div>` : ""}}
+          ${{liveHtml}}
           ${{errHtml}}
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <button class="omega-btn" style="flex:1" onclick="showQr('${{esc(p.name)}}')">📱 QR / .conf</button>
-          <button class="omega-btn omega-btn--red" onclick="delPeer('${{esc(p.name)}}')">🗑️</button>
+          <button type="button" class="omega-btn" style="flex:1" data-action="qr" data-name="${{esc(p.name)}}">📱 QR / .conf</button>
+          <button type="button" class="omega-btn omega-btn--red" data-action="delete" data-name="${{esc(p.name)}}" aria-label="${{esc(delAria + ' ' + p.name)}}" title="${{esc(delAria)}}">🗑️</button>
         </div>
       </div>`;
     }}).join("");
-  }});
+  }}).catch(() => OmegaUI.toast(NET_ERR));
 }}
 
 function saveSettings(ev) {{
@@ -686,13 +753,17 @@ function saveSettings(ev) {{
   OmegaUI.apiFetch("api/settings", {{
     method: "POST",
     body: JSON.stringify({{
+      interface: document.getElementById("cIface").value.trim(),
       endpoint: document.getElementById("cEp").value.trim(),
       server_public_key: document.getElementById("cPub").value.trim(),
       subnet: document.getElementById("cSub").value.trim(),
       dns: document.getElementById("cDns").value.trim(),
       apply_to_interface: document.getElementById("cApply").value === "true"
     }})
-  }}).then(r => {{ OmegaUI.toast(r.ok ? (lang==="es"?"Ajustes guardados":"Settings saved") : (r.data.error || "Error")); loadWg(); }});
+  }}).then(r => {{
+    OmegaUI.toast(r.ok ? (lang==="es"?"Ajustes guardados":"Settings saved") : ((r.data && r.data.error) || "Error"));
+    loadWg();
+  }}).catch(() => OmegaUI.toast(NET_ERR));
 }}
 
 function addPeer(ev) {{
@@ -706,39 +777,115 @@ function addPeer(ev) {{
       OmegaUI.toast(r.data.notice || (lang==="es"?"Perfil generado":"Profile created"));
       loadWg();
       showQr(name);
-    }} else OmegaUI.toast(r.data.error || "Error");
-  }});
+    }} else {{
+      OmegaUI.toast((r.data && r.data.error) || "Error");
+    }}
+  }}).catch(() => OmegaUI.toast(NET_ERR));
 }}
 
 function showQr(name) {{
   OmegaUI.apiFetch("api/peers/" + encodeURIComponent(name) + "/config").then(r => {{
-    if (!r.ok) return;
+    if (!r.ok) {{
+      OmegaUI.toast((r.data && r.data.error) || (lang==="es"?"No se pudo generar el QR":"Failed to load QR"));
+      return;
+    }}
+    activeConfName = name;
+    activeConfText = r.data.conf || "";
     document.getElementById("qrTitle").textContent = "🔐 " + name + ".conf";
     document.getElementById("qrSvgWrap").innerHTML = r.data.qr_svg;
-    document.getElementById("qrConf").textContent = r.data.conf;
-    document.getElementById("qrCard").hidden = false;
-  }});
+    document.getElementById("qrConf").textContent = activeConfText;
+    const card = document.getElementById("qrCard");
+    card.hidden = false;
+    card.scrollIntoView({{behavior: "smooth", block: "nearest"}});
+  }}).catch(() => OmegaUI.toast(NET_ERR));
+}}
+
+function copyConf() {{
+  if (!activeConfText) return;
+  const doneMsg = lang === "es" ? "Configuración .conf copiada" : ".conf copied to clipboard";
+  const failMsg = lang === "es" ? "No se pudo copiar al portapapeles" : "Clipboard copy failed";
+  if (navigator.clipboard && navigator.clipboard.writeText) {{
+    navigator.clipboard.writeText(activeConfText)
+      .then(() => OmegaUI.toast(doneMsg))
+      .catch(() => OmegaUI.toast(failMsg));
+    return;
+  }}
+  try {{
+    const ta = document.createElement("textarea");
+    ta.value = activeConfText;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    document.body.removeChild(ta);
+    OmegaUI.toast(doneMsg);
+  }} catch (_) {{
+    OmegaUI.toast(failMsg);
+  }}
+}}
+
+function downloadConf() {{
+  if (!activeConfText || !activeConfName) return;
+  const blob = new Blob([activeConfText], {{type: "text/plain;charset=utf-8"}});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = activeConfName + ".conf";
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }}
 
 function delPeer(name) {{
+  const promptMsg = lang === "es"
+    ? `¿Revocar y eliminar el peer "${{name}}"?`
+    : `Revoke and delete peer "${{name}}"?`;
+  if (!window.confirm(promptMsg)) return;
   OmegaUI.apiFetch("api/peers/" + encodeURIComponent(name), {{method: "DELETE"}}).then(r => {{
-    OmegaUI.toast(r.data.message || r.data.error || "Done");
+    OmegaUI.toast((r.data && (r.data.message || r.data.error)) || (lang === "es" ? "Completado" : "Done"));
+    if (r.ok && activeConfName === name) {{
+      document.getElementById("qrCard").hidden = true;
+      activeConfName = "";
+      activeConfText = "";
+    }}
     loadWg();
-  }});
+  }}).catch(() => OmegaUI.toast(NET_ERR));
 }}
 
 function sweepGuests() {{
   OmegaUI.apiFetch("api/sweep", {{method: "POST", body: "{{}}"}}).then(r => {{
-    if (r.ok) {{ OmegaUI.toast(r.data.notice || ("Removed: " + (r.data.removed || []).length)); loadWg(); }}
-  }});
+    if (r.ok) {{
+      OmegaUI.toast(r.data.notice || ("Removed: " + (r.data.removed || []).length));
+      loadWg();
+    }} else {{
+      OmegaUI.toast((r.data && r.data.error) || "Error");
+    }}
+  }}).catch(() => OmegaUI.toast(NET_ERR));
 }}
 
 function reconcileWg() {{
   OmegaUI.apiFetch("api/reconcile", {{method: "POST", body: "{{}}"}}).then(r => {{
-    OmegaUI.toast(r.data.notice || r.data.error || "Done");
+    OmegaUI.toast((r.data && (r.data.notice || r.data.error)) || "Done");
     loadWg();
-  }});
+  }}).catch(() => OmegaUI.toast(NET_ERR));
 }}
+
+document.getElementById("cfgForm").addEventListener("submit", saveSettings);
+document.getElementById("peerForm").addEventListener("submit", addPeer);
+document.getElementById("reconcileBtn").addEventListener("click", reconcileWg);
+document.getElementById("sweepBtn").addEventListener("click", sweepGuests);
+closeQrBtn.addEventListener("click", () => {{ document.getElementById("qrCard").hidden = true; }});
+document.getElementById("copyConfBtn").addEventListener("click", copyConf);
+document.getElementById("dlConfBtn").addEventListener("click", downloadConf);
+document.getElementById("peersGrid").addEventListener("click", ev => {{
+  const btn = ev.target.closest("button[data-action]");
+  if (!btn) return;
+  const name = btn.dataset.name || "";
+  if (btn.dataset.action === "qr") showQr(name);
+  else if (btn.dataset.action === "delete") delPeer(name);
+}});
 
 loadWg();
 </script>
@@ -747,11 +894,23 @@ loadWg();
 
 
 class WireGuardHandler(OmegaRequestHandler):
+    startup_has_root: bool | None = None
+
     def _paths(self) -> OmegaPaths:
         return getattr(self.server, "omega_paths", resolve_paths())
 
     def _cfg(self) -> dict[str, Any]:
         return load_config(self._paths())
+
+    def _has_root(self) -> bool:
+        cached = getattr(self.server, "omega_has_root", None)
+        if cached is None:
+            if self.startup_has_root is not None:
+                cached = self.startup_has_root
+            else:
+                cached = bool(detect_capabilities(check_root=True).has_root)
+            self.server.omega_has_root = cached  # type: ignore[attr-defined]
+        return bool(cached)
 
     def do_GET(self) -> None:
         path = urlsplit(self.path).path
@@ -762,18 +921,17 @@ class WireGuardHandler(OmegaRequestHandler):
         if not enforce_hub_auth(self, paths=paths, is_api=path.startswith("/api/")):
             return
         if path in ("/", "/index.html"):
-            self.send_html(200, _render_html(cfg))
+            send_panel_html(self, _render_html(cfg))
             return
         if path == "/api/peers":
             store = load_wg_store(paths)
             live = read_live_wg_telemetry(store.get("interface", "wg0"))
-            caps = detect_capabilities()
             self.send_json(200, {
                 "mode": "local_interface" if store["apply_to_interface"] else "profile_only",
                 "live_available": live["available"],
                 "live_source": live["source"],
                 "live_error": live.get("error", ""),
-                "has_root": caps.has_root,
+                "has_root": self._has_root(),
                 "settings": {
                     "interface": store["interface"],
                     "apply_to_interface": store["apply_to_interface"],
@@ -793,7 +951,12 @@ class WireGuardHandler(OmegaRequestHandler):
                 self.send_json(404, {"error": "Peer not found."})
                 return
             conf = render_client_conf(peer, store)
-            self.send_json(200, {"name": peer["name"], "sync_state": peer["sync_state"], "conf": conf, "qr_svg": make_qr_svg(conf)})
+            try:
+                qr_svg = make_qr_svg(conf)
+            except ValueError as exc:
+                self.send_json(400, {"error": f"QR code generation failed: {exc}"})
+                return
+            self.send_json(200, {"name": peer["name"], "sync_state": peer["sync_state"], "conf": conf, "qr_svg": qr_svg})
             return
         self.send_json(404, {"error": "Not found."})
 
@@ -814,7 +977,7 @@ class WireGuardHandler(OmegaRequestHandler):
                 return
             try:
                 updated = update_wg_settings(body, paths)
-            except ValueError as exc:
+            except (ValueError, TypeError) as exc:
                 self.send_json(400, {"error": str(exc)})
                 return
             self.send_json(200, {"ok": True, "settings": {k: updated[k] for k in ("interface", "apply_to_interface", "endpoint", "server_public_key", "subnet", "dns")}})
@@ -832,13 +995,13 @@ class WireGuardHandler(OmegaRequestHandler):
                     ttl_hours=body.get("ttl_hours"),
                     paths=paths,
                 )
-            except (ValueError, RuntimeError) as exc:
+            except (ValueError, TypeError, RuntimeError) as exc:
                 self.send_json(400, {"error": str(exc)})
                 return
             notice = (
                 "Profile generated locally (not applied to kernel interface)."
                 if peer["sync_state"] == "profile_only"
-                else (f"Peer applied to interface." if peer["sync_state"] == "applied" else f"Profile saved, interface sync pending/failed: {peer['last_sync_error']}")
+                else ("Peer applied to interface." if peer["sync_state"] == "applied" else f"Profile saved, interface sync pending/failed: {peer['last_sync_error']}")
             )
             self.send_json(200, {"ok": True, "notice": notice, "peer": _public_peer_view(peer, {})})
             return
@@ -876,6 +1039,7 @@ class WireGuardHandler(OmegaRequestHandler):
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     port = int(args[0]) if args and args[0].isdigit() else None
+    WireGuardHandler.startup_has_root = bool(detect_capabilities(check_root=True).has_root)
     run_loopback_server(WireGuardHandler, module_id="wireguard", default_port=8086, port_override=port)
     return 0
 

@@ -1,4 +1,4 @@
-"""Declarative module registry distinguishing implemented (M1-M2) vs planned (M3-M4) modules."""
+"""Declarative module registry for Omega Server core, panel, daemon, and external modules."""
 
 from __future__ import annotations
 
@@ -50,7 +50,7 @@ MODULES: tuple[ModuleSpec, ...] = (
         proxy_path="/",
         entrypoint="omega_server.modules.hub.proxy",
         profiles=("minimal", "standard", "full"),
-        termux_packages=("caddy", "openssl"),
+        termux_packages=("caddy", "openssl-tool"),
     ),
     ModuleSpec(
         id="services",

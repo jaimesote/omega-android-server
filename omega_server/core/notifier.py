@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import ssl
 import urllib.parse
 import urllib.request
 from typing import Any
@@ -45,9 +46,10 @@ class Notifier:
             payload["parse_mode"] = parse_mode
         data = urllib.parse.urlencode(payload).encode("utf-8")
 
+        ssl_ctx = ssl.create_default_context()
         for attempt in range(max(1, retries)):
             try:
-                with urllib.request.urlopen(url, data=data, timeout=timeout) as resp:
+                with urllib.request.urlopen(url, data=data, timeout=timeout, context=ssl_ctx) as resp:
                     if resp.status == 200:
                         return True
             except Exception as exc:

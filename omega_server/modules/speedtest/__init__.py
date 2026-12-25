@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import json
 import socket
 import sys
 import time
@@ -21,7 +22,13 @@ from omega_server.core.config import (
 from omega_server.core.i18n import normalize_lang
 from omega_server.core.network import detect_default_gateway, is_private_lan_ip
 from omega_server.core.server import OmegaRequestHandler
-from omega_server.core.web_panel import enforce_hub_auth, run_loopback_server, serve_shared_asset
+from omega_server.core.web_panel import (
+    enforce_hub_auth,
+    localized_panel_title,
+    run_loopback_server,
+    send_panel_html,
+    serve_shared_asset,
+)
 
 MAX_PAYLOAD_BYTES = 16 * 1024 * 1024  # 16 MiB cap for low-RAM devices
 DEFAULT_PAYLOAD_BYTES = 2 * 1024 * 1024
@@ -87,18 +94,24 @@ def measure_gateway_latency(cfg: dict[str, Any]) -> dict[str, Any]:
 
 def _render_html(cfg: dict[str, Any]) -> str:
     lang = normalize_lang(cfg.get("language"))
-    server_name = html.escape(str(cfg.get("server_name") or "Omega Server"))
+    server_name_raw = str(cfg.get("server_name") or "Omega Server")
+    server_name_js = json.dumps(server_name_raw).replace("<", "\\u003c")
+    page_title = localized_panel_title(cfg, "Connection Speed Test", "Test de Conexión")
     return f"""<!DOCTYPE html>
 <html lang="{lang}">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>{server_name} · Connection Speed Test</title>
+<title>{page_title}</title>
 <link rel="stylesheet" href="shared/theme.css">
 <style>
   .metric-big{{font-size:clamp(1.6rem,4vw,2.2rem);font-weight:700;color:var(--omega-text)}}
   .metric-unit{{font-size:.82rem;color:var(--omega-text-muted);font-weight:500}}
   .chart-wrap{{width:100%;overflow-x:auto;padding-top:6px}}
+  .chart-legend{{display:flex;gap:14px;flex-wrap:wrap;align-items:center;font-size:.78rem;color:var(--omega-text-muted);margin-bottom:6px}}
+  .legend-dot{{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:5px;vertical-align:middle}}
+  .st-err{{border-color:rgba(239,68,68,.45);background:rgba(239,68,68,.1);color:#fca5a5;font-size:.86rem}}
+  .st-stage{{display:flex;flex-direction:column;gap:8px;font-size:.84rem;color:var(--omega-text-muted)}}
   .hist-table{{width:100%;border-collapse:collapse;font-size:.82rem}}
   .hist-table th,.hist-table td{{text-align:left;padding:8px 6px;border-bottom:1px solid var(--omega-border)}}
   .hist-table th{{color:var(--omega-text-muted);font-weight:600}}
@@ -108,9 +121,9 @@ def _render_html(cfg: dict[str, Any]) -> str:
 <div class="omega-container">
   <div class="omega-topbar">
     <a class="omega-back" href="/">← <span data-en="Back to Hub" data-es="Volver al Hub">Back to Hub</span></a>
-    <div class="omega-lang-switch">
-      <button id="lang-en" type="button" onclick="OmegaUI.setLang('en')">EN</button>
-      <button id="lang-es" type="button" onclick="OmegaUI.setLang('es')">ES</button>
+    <div class="omega-lang-switch" role="group" aria-label="Language">
+      <button id="lang-en" type="button">EN</button>
+      <button id="lang-es" type="button">ES</button>
     </div>
   </div>
   <header class="omega-header">
@@ -118,41 +131,87 @@ def _render_html(cfg: dict[str, Any]) -> str:
       <h1>📶 <span data-en="Connection Speed Test" data-es="Test de Conexión">Connection Speed Test</span></h1>
       <p data-en="Private LAN/VPN latency, jitter, download & upload test (100% offline-capable, zero external CDNs)" data-es="Diagnóstico privado de latencia, jitter, bajada y subida LAN/VPN (funciona sin Internet, sin CDNs externos)"></p>
     </div>
-    <button id="runBtn" class="omega-btn" type="button" onclick="runTest()">▶ <span data-en="Start Test" data-es="Iniciar test">Start Test</span></button>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <button id="runBtn" class="omega-btn" type="button">▶ <span data-en="Start Test" data-es="Iniciar test">Start Test</span></button>
+      <button id="cancelBtn" class="omega-btn omega-btn--red" type="button" hidden>✕ <span data-en="Cancel" data-es="Cancelar">Cancel</span></button>
+    </div>
   </header>
 
-  <div class="omega-grid" style="grid-template-columns:repeat(auto-fit,minmax(200px,1fr))">
-    <div class="omega-card"><div class="omega-card-header"><strong data-en="Latency (Ping)" data-es="Latencia (Ping)">Latency</strong></div><div class="metric-big"><span id="mPing">—</span> <span class="metric-unit">ms</span></div></div>
-    <div class="omega-card"><div class="omega-card-header"><strong>Jitter</strong></div><div class="metric-big"><span id="mJitter">—</span> <span class="metric-unit">ms</span></div></div>
-    <div class="omega-card"><div class="omega-card-header"><strong data-en="Download" data-es="Bajada">Download</strong></div><div class="metric-big"><span id="mDown">—</span> <span class="metric-unit">Mbps</span></div></div>
-    <div class="omega-card"><div class="omega-card-header"><strong data-en="Upload" data-es="Subida">Upload</strong></div><div class="metric-big"><span id="mUp">—</span> <span class="metric-unit">Mbps</span></div></div>
-  </div>
+  <main class="omega-main">
+    <section id="stError" class="omega-card st-err" hidden role="alert"></section>
 
-  <section class="omega-card">
-    <div class="omega-card-header">
-      <strong data-en="Recent History (Local SVG)" data-es="Historial reciente (SVG local)">Recent History</strong>
-      <span id="gwBadge" class="omega-badge omega-badge--muted">Gateway: —</span>
+    <section id="stStageCard" class="omega-card st-stage" hidden aria-live="polite">
+      <div style="display:flex;justify-content:space-between;gap:8px;align-items:center">
+        <strong id="stStageText" style="color:var(--omega-text)">...</strong>
+        <span id="stStagePct">0%</span>
+      </div>
+      <div class="omega-progress-bg"><div id="stStageBar" class="omega-progress-fill" style="width:0%"></div></div>
+    </section>
+
+    <div class="omega-grid" style="grid-template-columns:repeat(auto-fit,minmax(200px,1fr))">
+      <div class="omega-card"><div class="omega-card-header"><strong data-en="Latency (Ping)" data-es="Latencia (Ping)">Latency</strong></div><div class="metric-big"><span id="mPing">—</span> <span class="metric-unit">ms</span></div></div>
+      <div class="omega-card"><div class="omega-card-header"><strong>Jitter</strong></div><div class="metric-big"><span id="mJitter">—</span> <span class="metric-unit">ms</span></div></div>
+      <div class="omega-card"><div class="omega-card-header"><strong data-en="Download" data-es="Bajada">Download</strong></div><div class="metric-big"><span id="mDown">—</span> <span class="metric-unit">Mbps</span></div></div>
+      <div class="omega-card"><div class="omega-card-header"><strong data-en="Upload" data-es="Subida">Upload</strong></div><div class="metric-big"><span id="mUp">—</span> <span class="metric-unit">Mbps</span></div></div>
     </div>
-    <div id="chartBox" class="chart-wrap"></div>
-    <div style="overflow-x:auto">
-      <table class="hist-table">
-        <thead><tr>
-          <th data-en="Time" data-es="Hora">Time</th>
-          <th>Ping</th>
-          <th>Jitter</th>
-          <th data-en="Download" data-es="Bajada">Download</th>
-          <th data-en="Upload" data-es="Subida">Upload</th>
-        </tr></thead>
-        <tbody id="histBody"></tbody>
-      </table>
-    </div>
-  </section>
+
+    <section class="omega-card">
+      <div class="omega-card-header">
+        <strong data-en="Recent History (Local SVG)" data-es="Historial reciente (SVG local)">Recent History</strong>
+        <span id="gwBadge" class="omega-badge omega-badge--muted">Gateway: —</span>
+      </div>
+      <div id="chartBox" class="chart-wrap"></div>
+      <div style="overflow-x:auto">
+        <table class="hist-table">
+          <thead><tr>
+            <th data-en="Time" data-es="Hora">Time</th>
+            <th>Ping</th>
+            <th>Jitter</th>
+            <th data-en="Download" data-es="Bajada">Download</th>
+            <th data-en="Upload" data-es="Subida">Upload</th>
+          </tr></thead>
+          <tbody id="histBody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
 </div>
 <script src="shared/common.js"></script>
 <script>
 const lang = OmegaUI.getLang("{lang}");
+const SERVER_NAME = {server_name_js};
+const NET_ERR = lang === "es" ? "Error de red" : "Network error";
+document.documentElement.lang = lang;
+document.title = SERVER_NAME + " · " + (lang === "es" ? "Test de Conexión" : "Connection Speed Test");
 document.getElementById("lang-" + lang).classList.add("active");
+document.getElementById("lang-en").addEventListener("click", () => OmegaUI.setLang("en"));
+document.getElementById("lang-es").addEventListener("click", () => OmegaUI.setLang("es"));
 document.querySelectorAll("[data-en]").forEach(el => el.textContent = el.getAttribute("data-" + lang));
+
+let activeController = null;
+
+function setError(msg) {{
+  const box = document.getElementById("stError");
+  if (!msg) {{
+    box.hidden = true;
+    box.textContent = "";
+    return;
+  }}
+  box.textContent = "⚠️ " + msg;
+  box.hidden = false;
+}}
+
+function setStage(text, pct) {{
+  const card = document.getElementById("stStageCard");
+  if (!text) {{
+    card.hidden = true;
+    return;
+  }}
+  card.hidden = false;
+  document.getElementById("stStageText").textContent = text;
+  document.getElementById("stStagePct").textContent = pct + "%";
+  document.getElementById("stStageBar").style.width = pct + "%";
+}}
 
 function renderSparkline(items) {{
   const box = document.getElementById("chartBox");
@@ -161,14 +220,27 @@ function renderSparkline(items) {{
     box.innerHTML = `<p style="font-size:.82rem;color:var(--omega-text-muted)">${{lang==="es"?"Ejecuta al menos 2 pruebas para dibujar el gráfico local.":"Run at least 2 tests to render the local chart."}}</p>`;
     return;
   }}
-  const w = 640, h = 110, pad = 12;
+  const w = 640, h = 120, padL = 46, padR = 14, padT = 14, padB = 18;
   const maxVal = Math.max(10, ...recent.map(r => Math.max(r.download_mbps || 0, r.upload_mbps || 0)));
+  const plotW = w - padL - padR;
+  const plotH = h - padT - padB;
   const pts = (key) => recent.map((r, i) => {{
-    const x = pad + (i / (recent.length - 1)) * (w - pad * 2);
-    const y = h - pad - ((r[key] || 0) / maxVal) * (h - pad * 2);
+    const x = padL + (i / (recent.length - 1)) * plotW;
+    const y = padT + plotH - ((r[key] || 0) / maxVal) * plotH;
     return `${{x.toFixed(1)}},${{y.toFixed(1)}}`;
   }}).join(" ");
-  box.innerHTML = `<svg viewBox="0 0 ${{w}} ${{h}}" style="width:100%;max-height:130px;background:rgba(0,0,0,.22);border-radius:10px">
+  const dlLbl = lang === "es" ? "Bajada (Mbps)" : "Download (Mbps)";
+  const ulLbl = lang === "es" ? "Subida (Mbps)" : "Upload (Mbps)";
+  box.innerHTML = `<div class="chart-legend">
+    <span><i class="legend-dot" style="background:#3b82f6"></i>${{dlLbl}}</span>
+    <span><i class="legend-dot" style="background:#10b981"></i>${{ulLbl}}</span>
+    <span style="margin-left:auto">${{lang==="es"?"Máx":"Max"}}: ${{maxVal.toFixed(1)}} Mbps</span>
+  </div>
+  <svg viewBox="0 0 ${{w}} ${{h}}" role="img" aria-label="${{dlLbl}} / ${{ulLbl}}" style="width:100%;max-height:140px;background:rgba(0,0,0,.22);border-radius:10px">
+    <line x1="${{padL}}" y1="${{padT}}" x2="${{w - padR}}" y2="${{padT}}" stroke="rgba(148,163,184,0.2)" stroke-dasharray="3,3" />
+    <line x1="${{padL}}" y1="${{padT + plotH}}" x2="${{w - padR}}" y2="${{padT + plotH}}" stroke="rgba(148,163,184,0.25)" />
+    <text x="6" y="${{padT + 4}}" fill="#94a3b8" font-size="10">${{maxVal.toFixed(0)}}</text>
+    <text x="6" y="${{padT + plotH}}" fill="#94a3b8" font-size="10">0</text>
     <polyline fill="none" stroke="#3b82f6" stroke-width="2.5" points="${{pts('download_mbps')}}" />
     <polyline fill="none" stroke="#10b981" stroke-width="2.5" points="${{pts('upload_mbps')}}" />
   </svg>`;
@@ -176,7 +248,10 @@ function renderSparkline(items) {{
 
 function loadHistory() {{
   OmegaUI.apiFetch("api/history").then(res => {{
-    if (!res.ok) return;
+    if (!res.ok) {{
+      OmegaUI.toast((res.data && res.data.error) || NET_ERR);
+      return;
+    }}
     const items = res.data.history || [];
     const gw = res.data.gateway || {{}};
     const na = lang === "es" ? "No disponible" : "Not available";
@@ -187,18 +262,38 @@ function loadHistory() {{
       const dt = new Date((r.timestamp || 0) * 1000).toLocaleTimeString();
       return `<tr><td>${{dt}}</td><td>${{r.ping_ms ?? "—"}} ms</td><td>${{r.jitter_ms ?? "—"}} ms</td><td>${{r.download_mbps ?? "—"}} Mbps</td><td>${{r.upload_mbps ?? "—"}} Mbps</td></tr>`;
     }}).join("");
-  }});
+  }}).catch(() => OmegaUI.toast(NET_ERR));
+}}
+
+async function checkedFetch(url, opts) {{
+  const resp = await fetch(url, opts);
+  if (resp.status === 401) {{
+    window.location.href = "/";
+    throw new Error("Unauthorized");
+  }}
+  if (!resp.ok) {{
+    throw new Error("HTTP " + resp.status);
+  }}
+  return resp;
 }}
 
 async function runTest() {{
   const btn = document.getElementById("runBtn");
+  const cancelBtn = document.getElementById("cancelBtn");
   btn.disabled = true;
+  cancelBtn.hidden = false;
+  setError("");
+  activeController = new AbortController();
+  const signal = activeController.signal;
+
   try {{
     // 1. Ping & Jitter (5 samples)
     const rtts = [];
     for (let i = 0; i < 5; i++) {{
+      setStage((lang === "es" ? "Midiendo latencia" : "Measuring latency") + ` (${{i + 1}}/5)...`, 5 + i * 5);
       const t0 = performance.now();
-      await fetch("api/ping?n=" + i, {{credentials: "same-origin", cache: "no-store"}});
+      const pingResp = await checkedFetch("api/ping?n=" + i, {{credentials: "same-origin", cache: "no-store", signal}});
+      await pingResp.text();
       rtts.push(performance.now() - t0);
     }}
     const pingMs = rtts.reduce((a, b) => a + b, 0) / rtts.length;
@@ -207,34 +302,68 @@ async function runTest() {{
     document.getElementById("mJitter").textContent = jitterMs.toFixed(1);
 
     // 2. Download test (2 MiB from Omega Server over same HTTPS Hub)
+    setStage(lang === "es" ? "Midiendo velocidad de bajada (2 MiB)..." : "Measuring download speed (2 MiB)...", 45);
     const dlBytes = 2 * 1024 * 1024;
     const tD0 = performance.now();
-    const dlResp = await fetch("api/payload?bytes=" + dlBytes, {{credentials: "same-origin", cache: "no-store"}});
+    const dlResp = await checkedFetch("api/payload?bytes=" + dlBytes, {{credentials: "same-origin", cache: "no-store", signal}});
     const dlBuf = await dlResp.arrayBuffer();
+    if (!dlBuf.byteLength) throw new Error(lang === "es" ? "Descarga vacía" : "Empty download payload");
     const dlSec = Math.max(0.001, (performance.now() - tD0) / 1000);
     const dlMbps = (dlBuf.byteLength * 8) / (dlSec * 1e6);
     document.getElementById("mDown").textContent = dlMbps.toFixed(1);
 
     // 3. Upload test (1 MiB to Omega Server)
+    setStage(lang === "es" ? "Midiendo velocidad de subida (1 MiB)..." : "Measuring upload speed (1 MiB)...", 75);
     const upBuf = new Uint8Array(1024 * 1024);
     const tU0 = performance.now();
-    const upResp = await fetch("api/upload", {{method: "POST", credentials: "same-origin", body: upBuf}});
+    const upResp = await checkedFetch("api/upload", {{
+      method: "POST",
+      credentials: "same-origin",
+      headers: {{"Content-Type": "application/octet-stream"}},
+      body: upBuf,
+      signal
+    }});
+    await upResp.json().catch(() => ({{}}));
     const upSec = Math.max(0.001, (performance.now() - tU0) / 1000);
-    const upMbps = upResp.ok ? (upBuf.byteLength * 8) / (upSec * 1e6) : 0;
+    const upMbps = (upBuf.byteLength * 8) / (upSec * 1e6);
     document.getElementById("mUp").textContent = upMbps.toFixed(1);
 
-    await OmegaUI.apiFetch("api/history", {{
+    setStage(lang === "es" ? "Guardando resultado..." : "Saving result...", 92);
+    const saveRes = await OmegaUI.apiFetch("api/history", {{
       method: "POST",
-      body: JSON.stringify({{mode: "lan_https", ping_ms: pingMs, jitter_ms: jitterMs, download_mbps: dlMbps, upload_mbps: upMbps}})
+      body: JSON.stringify({{mode: "lan_https", ping_ms: pingMs, jitter_ms: jitterMs, download_mbps: dlMbps, upload_mbps: upMbps}}),
+      signal
     }});
+    if (!saveRes.ok) {{
+      throw new Error((saveRes.data && saveRes.data.error) || ("HTTP " + saveRes.status));
+    }}
+    setStage(lang === "es" ? "Prueba completada" : "Test completed", 100);
     OmegaUI.toast(lang === "es" ? "Prueba completada" : "Test finished");
     loadHistory();
-  }} catch (_) {{
-    OmegaUI.toast(lang === "es" ? "Error durante la prueba" : "Speed test failed");
+  }} catch (err) {{
+    if (err && err.name === "AbortError") {{
+      setStage(lang === "es" ? "Prueba cancelada" : "Test cancelled", 0);
+      OmegaUI.toast(lang === "es" ? "Prueba cancelada" : "Test cancelled");
+    }} else if (err && err.message === "Unauthorized") {{
+      return;
+    }} else {{
+      const detail = (err && err.message) ? err.message : NET_ERR;
+      const msg = (lang === "es" ? "La prueba falló y no se guardó: " : "Speed test failed (not saved): ") + detail;
+      setStage("", 0);
+      setError(msg);
+      OmegaUI.toast(msg);
+    }}
   }} finally {{
+    activeController = null;
     btn.disabled = false;
+    cancelBtn.hidden = true;
   }}
 }}
+
+document.getElementById("runBtn").addEventListener("click", runTest);
+document.getElementById("cancelBtn").addEventListener("click", () => {{
+  if (activeController) activeController.abort();
+}});
 
 loadHistory();
 </script>
@@ -261,7 +390,7 @@ class SpeedtestHandler(OmegaRequestHandler):
         if not enforce_hub_auth(self, paths=paths, is_api=path.startswith("/api/")):
             return
         if path in ("/", "/index.html"):
-            self.send_html(200, _render_html(cfg))
+            send_panel_html(self, _render_html(cfg))
             return
         if path == "/api/ping":
             self.send_json(200, {"pong": True, "ts": time.time()})

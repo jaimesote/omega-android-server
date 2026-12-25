@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import os
 import secrets
 import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
+from urllib.parse import urlsplit
 
 try:
     import fcntl
@@ -30,6 +32,9 @@ HUB_HEADER = "X-Omega-Hub"
 HUB_TOKEN_VERSION = "v2"
 HUB_MIN_SECRET = 32
 PBKDF2_ITERATIONS = 200_000
+LOCKOUT_SECONDS = 60
+LOCKOUT_BACKOFF_MULTIPLIERS = (1, 2, 5, 15, 60)
+LOCKOUT_MAX_SECONDS = 3600
 REBOOT_DRIFT_TOLERANCE_S = 15.0
 
 KERNEL_BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
@@ -222,7 +227,11 @@ def set_pin(pin: str, *, paths: OmegaPaths | None = None, min_length: int = 6) -
     }
     with _auth_lock(p):
         atomic_write_json(p.auth_file, record, mode=0o600)
-        atomic_write_json(p.auth_fails_file, {"count": 0, "blocked_until": 0.0}, mode=0o600)
+        atomic_write_json(
+            p.auth_fails_file,
+            {"count": 0, "blocked_until": 0.0, "lockout_strikes": 0},
+            mode=0o600,
+        )
     return True, "PIN updated."
 
 
@@ -232,21 +241,32 @@ def has_pin(paths: OmegaPaths | None = None) -> bool:
     return isinstance(rec, dict) and bool(rec.get("pin_hash")) and bool(rec.get("pin_salt"))
 
 
+def _compute_lockout_duration(lockout_strikes: int, base_seconds: int = LOCKOUT_SECONDS) -> int:
+    idx = min(max(1, int(lockout_strikes)) - 1, len(LOCKOUT_BACKOFF_MULTIPLIERS) - 1)
+    base = max(1, int(base_seconds))
+    duration = base * LOCKOUT_BACKOFF_MULTIPLIERS[idx]
+    return min(max(LOCKOUT_MAX_SECONDS, base), duration)
+
+
 def verify_pin(
     pin: str,
     *,
     paths: OmegaPaths | None = None,
     max_attempts: int = 5,
-    lockout_seconds: int = 60,
+    lockout_seconds: int = LOCKOUT_SECONDS,
     now: float | None = None,
 ) -> tuple[bool, str]:
-    """Verify PIN in constant time with disk-persisted brute-force lockout."""
+    """Verify PIN in constant time with disk-persisted brute-force exponential lockout."""
     p = paths or resolve_paths()
     current_time = time.time() if now is None else float(now)
     with _auth_lock(p):
-        fails = load_json_safe(p.auth_fails_file, default={"count": 0, "blocked_until": 0.0})
+        fails = load_json_safe(
+            p.auth_fails_file,
+            default={"count": 0, "blocked_until": 0.0, "lockout_strikes": 0},
+        )
         count = int(fails.get("count", 0)) if isinstance(fails, dict) else 0
         blocked_until = float(fails.get("blocked_until", 0.0)) if isinstance(fails, dict) else 0.0
+        lockout_strikes = max(0, int(fails.get("lockout_strikes", 0))) if isinstance(fails, dict) else 0
 
         if current_time < blocked_until:
             wait = max(1, int(blocked_until - current_time))
@@ -265,16 +285,30 @@ def verify_pin(
             matched = False
 
         if matched:
-            if count or blocked_until:
-                atomic_write_json(p.auth_fails_file, {"count": 0, "blocked_until": 0.0}, mode=0o600)
+            if count or blocked_until or lockout_strikes:
+                atomic_write_json(
+                    p.auth_fails_file,
+                    {"count": 0, "blocked_until": 0.0, "lockout_strikes": 0},
+                    mode=0o600,
+                )
             return True, "OK"
 
         count += 1
         if count >= max_attempts:
-            blocked_until = current_time + lockout_seconds
-            atomic_write_json(p.auth_fails_file, {"count": 0, "blocked_until": blocked_until}, mode=0o600)
-            return False, f"Too many attempts. Locked for {lockout_seconds}s."
-        atomic_write_json(p.auth_fails_file, {"count": count, "blocked_until": 0.0}, mode=0o600)
+            lockout_strikes += 1
+            duration = _compute_lockout_duration(lockout_strikes, lockout_seconds)
+            blocked_until = current_time + duration
+            atomic_write_json(
+                p.auth_fails_file,
+                {"count": 0, "blocked_until": blocked_until, "lockout_strikes": lockout_strikes},
+                mode=0o600,
+            )
+            return False, f"Too many attempts. Locked for {duration}s."
+        atomic_write_json(
+            p.auth_fails_file,
+            {"count": count, "blocked_until": 0.0, "lockout_strikes": lockout_strikes},
+            mode=0o600,
+        )
         return False, "Invalid PIN."
 
 
@@ -330,6 +364,13 @@ def read_hub_secrets(paths: OmegaPaths | None = None) -> dict[str, bytes] | None
     return {"key": key.encode("ascii"), "provenance": prov.encode("ascii")}
 
 
+def _format_https_origin(host: str, port: int) -> str:
+    clean_host = (host or "").strip()
+    if not clean_host:
+        return ""
+    return f"https://{clean_host}" if int(port) == 443 else f"https://{clean_host}:{int(port)}"
+
+
 def expected_hub_origin(cfg: dict[str, Any], environ: dict[str, str] | None = None) -> str:
     env = os.environ if environ is None else environ
     override = (env.get("OMEGA_HUB_ORIGIN") or "").strip().rstrip("/")
@@ -340,15 +381,57 @@ def expected_hub_origin(cfg: dict[str, Any], environ: dict[str, str] | None = No
     hub_port = int(net.get("hub_port") or 8443)
     if not lan_ip:
         return ""
-    return f"https://{lan_ip}:{hub_port}"
+    return _format_https_origin(lan_ip, hub_port)
 
 
-def hub_origin_ok(handler: Any, expected_origin: str) -> bool:
-    """Strict CSRF check: exact Origin header match and reject Sec-Fetch-Site: cross-site."""
-    expected = (expected_origin or "").strip().rstrip("/")
-    if not expected:
-        return False
-    if handler is None:
+def allowed_hub_origins(cfg: dict[str, Any], environ: dict[str, str] | None = None) -> set[str]:
+    """Return all allowed HTTPS Hub origins matching TLS SANs (LAN IP, localhost, 127.0.0.1)."""
+    env = os.environ if environ is None else environ
+    override = (env.get("OMEGA_HUB_ORIGIN") or "").strip().rstrip("/")
+    if override:
+        return {override}
+    net = cfg.get("network") or {}
+    lan_ip = (net.get("lan_ip") or "").strip()
+    hub_port = int(net.get("hub_port") or 8443)
+    if not lan_ip:
+        return set()
+    return {
+        _format_https_origin(lan_ip, hub_port),
+        _format_https_origin("localhost", hub_port),
+        _format_https_origin("127.0.0.1", hub_port),
+    }
+
+
+def _expand_origin_candidates(expected_origin: str | Iterable[str] | dict[str, Any]) -> set[str]:
+    if isinstance(expected_origin, dict):
+        return allowed_hub_origins(expected_origin)
+    if isinstance(expected_origin, str):
+        exp = expected_origin.strip().rstrip("/")
+        if not exp:
+            return set()
+        candidates = {exp}
+        parsed = urlsplit(exp)
+        host = (parsed.hostname or "").strip().lower()
+        if parsed.scheme == "https" and host:
+            is_ip_or_local = host == "localhost"
+            if not is_ip_or_local:
+                try:
+                    ipaddress.IPv4Address(host)
+                    is_ip_or_local = True
+                except ValueError:
+                    is_ip_or_local = False
+            if is_ip_or_local:
+                port = parsed.port or 443
+                candidates.add(_format_https_origin("localhost", port))
+                candidates.add(_format_https_origin("127.0.0.1", port))
+        return candidates
+    return {str(item).strip().rstrip("/") for item in expected_origin if str(item).strip()}
+
+
+def hub_origin_ok(handler: Any, expected_origin: str | Iterable[str] | dict[str, Any]) -> bool:
+    """Strict CSRF check: exact Origin match against allowed origins and reject Sec-Fetch-Site: cross-site."""
+    candidates = _expand_origin_candidates(expected_origin)
+    if not candidates or handler is None:
         return False
     sfs = (handler.headers.get("Sec-Fetch-Site") or "").strip().lower()
     if sfs and sfs not in ("same-origin", "none"):
@@ -356,7 +439,12 @@ def hub_origin_ok(handler: Any, expected_origin: str) -> bool:
     origin = (handler.headers.get("Origin") or "").strip().rstrip("/")
     if not origin or origin == "null":
         return False
-    return hmac.compare_digest(origin, expected)
+    return any(hmac.compare_digest(origin, cand) for cand in candidates)
+
+
+def check_csrf(handler: Any, cfg: dict[str, Any], *, environ: dict[str, str] | None = None) -> bool:
+    """Validate Origin and Sec-Fetch-Site against allowed_hub_origins(cfg)."""
+    return hub_origin_ok(handler, allowed_hub_origins(cfg, environ=environ))
 
 
 def issue_hub_token(

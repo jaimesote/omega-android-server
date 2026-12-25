@@ -3,14 +3,22 @@
 from __future__ import annotations
 
 import copy
+import ipaddress
 import json
 import os
+import re
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from omega_server.core.network import is_private_lan_ip
+
 SCHEMA_VERSION = 1
+
+_ADGUARD_HOSTNAME_RE = re.compile(
+    r"^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$"
+)
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "schema_version": SCHEMA_VERSION,
@@ -40,7 +48,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "hub": {"enabled": True, "port": 8443},
         "services": {"enabled": True, "port": 8080},
         "monitor": {"enabled": True, "port": 8090},
-        # Future M3/M4 module config slots (disabled until implemented)
+        # Optional module config slots (safe-by-default: disabled until enabled by profile/user)
         "hosts": {"enabled": False, "port": 8085},
         "netwatch": {"enabled": False, "port": 8097},
         "speedtest": {"enabled": False, "port": 8099},
@@ -194,6 +202,24 @@ def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]
     return merged
 
 
+def _is_valid_adguard_hostname(raw_host: Any) -> bool:
+    if not isinstance(raw_host, str):
+        return False
+    if not raw_host or raw_host != raw_host.strip():
+        return False
+    if len(raw_host) > 253 or not _ADGUARD_HOSTNAME_RE.fullmatch(raw_host):
+        return False
+    low = raw_host.lower()
+    if low in ("localhost", "127.0.0.1"):
+        return False
+    try:
+        ipaddress.ip_address(raw_host)
+        return False
+    except ValueError:
+        pass
+    return True
+
+
 def validate_config(cfg: dict[str, Any]) -> list[str]:
     """Validate configuration invariants; returns list of human-readable errors (empty = valid)."""
     errors: list[str] = []
@@ -201,6 +227,18 @@ def validate_config(cfg: dict[str, Any]) -> list[str]:
         return ["Configuration must be a JSON object."]
 
     net = cfg.get("network") or {}
+    raw_lan_ip = net.get("lan_ip")
+    lan_ip_ok = False
+    if isinstance(raw_lan_ip, str) and raw_lan_ip and raw_lan_ip == raw_lan_ip.strip():
+        try:
+            ip_obj = ipaddress.IPv4Address(raw_lan_ip)
+            if str(ip_obj) == raw_lan_ip and (is_private_lan_ip(raw_lan_ip) or raw_lan_ip == "127.0.0.1"):
+                lan_ip_ok = True
+        except ValueError:
+            lan_ip_ok = False
+    if not lan_ip_ok:
+        errors.append("network.lan_ip must be a valid RFC1918 private IPv4 address or 127.0.0.1.")
+
     hub_port = net.get("hub_port")
     if not isinstance(hub_port, int) or not (1024 <= hub_port <= 65535):
         errors.append("network.hub_port must be an unprivileged TCP port (1024-65535).")
@@ -212,6 +250,15 @@ def validate_config(cfg: dict[str, Any]) -> list[str]:
     bind_host = str(net.get("bind_backends_host") or "127.0.0.1")
     if bind_host not in ("127.0.0.1", "::1", "localhost"):
         errors.append("network.bind_backends_host must be loopback (127.0.0.1).")
+
+    sec = cfg.get("security")
+    if sec is not None and not isinstance(sec, dict):
+        errors.append("security must be a JSON object.")
+    elif isinstance(sec, dict):
+        if sec.get("hub_sso_enabled", True) is not True:
+            errors.append("security.hub_sso_enabled must be true (Hub SSO cannot be disabled).")
+        if sec.get("allow_insecure_http_lan", False) is not False:
+            errors.append("security.allow_insecure_http_lan must be false (insecure HTTP on LAN is forbidden).")
 
     mods = cfg.get("modules") or {}
     seen_ports: dict[int, str] = {}
@@ -236,24 +283,27 @@ def validate_config(cfg: dict[str, Any]) -> list[str]:
     # 1. Non-root DNS must never use 5353 (conflicts with mDNS) or privileged ports (<1024).
     # 2. Admin UI must use an isolated HTTPS hostname (RFC 6265) and non-colliding ports.
     ag = mods.get("adguard") or {}
-    if isinstance(ag, dict) and ag.get("enabled"):
-        if not ag.get("use_root"):
-            dns_port = ag.get("dns_port")
-            if dns_port == 5353:
-                errors.append("modules.adguard.dns_port cannot use 5353 (conflicts with mDNS); choose another port >=1024 such as 5335.")
-            elif not isinstance(dns_port, int) or not (1024 <= dns_port <= 65535):
-                errors.append("modules.adguard.dns_port without root must be between 1024 and 65535.")
-        for key in ("admin_loopback_port", "admin_https_port"):
-            p_val = ag.get(key)
-            if not isinstance(p_val, int) or not (1024 <= p_val <= 65535):
-                errors.append(f"modules.adguard.{key} must be an unprivileged TCP port (1024-65535).")
-            elif p_val in seen_ports:
-                errors.append(f"Port conflict: modules.adguard.{key} ({p_val}) collides with '{seen_ports[p_val]}'.")
-            else:
-                seen_ports[p_val] = f"adguard.{key}"
-        ag_host = str(ag.get("admin_https_hostname") or "").strip().lower()
-        if not ag_host or "." not in ag_host or ag_host in ("localhost", "127.0.0.1"):
-            errors.append("modules.adguard.admin_https_hostname must be a distinct hostname (e.g. adguard.omega.local) for cookie isolation.")
+    if isinstance(ag, dict):
+        raw_ag_host = ag.get("admin_https_hostname")
+        if ag.get("enabled"):
+            if not ag.get("use_root"):
+                dns_port = ag.get("dns_port")
+                if dns_port == 5353:
+                    errors.append("modules.adguard.dns_port cannot use 5353 (conflicts with mDNS); choose another port >=1024 such as 5335.")
+                elif not isinstance(dns_port, int) or not (1024 <= dns_port <= 65535):
+                    errors.append("modules.adguard.dns_port without root must be between 1024 and 65535.")
+            for key in ("admin_loopback_port", "admin_https_port"):
+                p_val = ag.get(key)
+                if not isinstance(p_val, int) or not (1024 <= p_val <= 65535):
+                    errors.append(f"modules.adguard.{key} must be an unprivileged TCP port (1024-65535).")
+                elif p_val in seen_ports:
+                    errors.append(f"Port conflict: modules.adguard.{key} ({p_val}) collides with '{seen_ports[p_val]}'.")
+                else:
+                    seen_ports[p_val] = f"adguard.{key}"
+            if not _is_valid_adguard_hostname(raw_ag_host):
+                errors.append("modules.adguard.admin_https_hostname must be a valid distinct RFC hostname (e.g. adguard.omega.local) for cookie isolation.")
+        elif raw_ag_host not in (None, "") and not _is_valid_adguard_hostname(raw_ag_host):
+            errors.append("modules.adguard.admin_https_hostname must be a valid distinct RFC hostname (e.g. adguard.omega.local) for cookie isolation.")
 
     return errors
 

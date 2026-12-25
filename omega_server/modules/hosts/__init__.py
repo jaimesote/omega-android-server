@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import json
 import re
 import socket
 import subprocess
@@ -24,7 +25,13 @@ from omega_server.core.i18n import normalize_lang
 from omega_server.core.network import compute_broadcast, is_private_lan_ip, send_wake_on_lan
 from omega_server.core.notifier import Notifier
 from omega_server.core.server import OmegaRequestHandler
-from omega_server.core.web_panel import enforce_hub_auth, run_loopback_server, serve_shared_asset
+from omega_server.core.web_panel import (
+    enforce_hub_auth,
+    localized_panel_title,
+    run_loopback_server,
+    send_panel_html,
+    serve_shared_asset,
+)
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 MAC_RE = re.compile(r"^([0-9A-Fa-f]{2}[:\-]){5}[0-9A-Fa-f]{2}$")
@@ -158,12 +165,19 @@ def create_host(entry: dict[str, Any], paths: OmegaPaths | None = None) -> dict[
 
 
 def update_host(host_id: str, entry: dict[str, Any], paths: OmegaPaths | None = None) -> dict[str, Any]:
-    """Explicitly edit an existing LAN host by its stable ID."""
+    """Explicitly edit an existing LAN host by its stable ID while preserving omitted optional fields."""
+    if not isinstance(entry, dict):
+        raise ValueError("Host entry must be a JSON object.")
     p = paths or resolve_paths()
     hosts = load_hosts(p)
     for idx, existing in enumerate(hosts):
         if existing["id"] == host_id:
-            validated = validate_host_entry(entry, forced_id=host_id)
+            merged = dict(entry)
+            if "wol_port" not in merged:
+                merged["wol_port"] = existing.get("wol_port", 9)
+            if "ssh_user" not in merged:
+                merged["ssh_user"] = existing.get("ssh_user", "")
+            validated = validate_host_entry(merged, forced_id=host_id)
             hosts[idx] = validated
             save_hosts(hosts, p)
             return validated
@@ -250,30 +264,33 @@ def wake_host_by_id(
 
 def _render_html(cfg: dict[str, Any]) -> str:
     lang = normalize_lang(cfg.get("language"))
-    server_name = html.escape(str(cfg.get("server_name") or "Omega Server"))
+    server_name_raw = str(cfg.get("server_name") or "Omega Server")
+    server_name_js = json.dumps(server_name_raw).replace("<", "\\u003c")
+    page_title = localized_panel_title(cfg, "Hosts & Wake-on-LAN", "Equipos y Wake-on-LAN")
+    ph_name = "Estación" if lang == "es" else "Workstation"
+    ph_notes = "PC escritorio" if lang == "es" else "Desk PC"
     return f"""<!DOCTYPE html>
 <html lang="{lang}">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>{server_name} · Hosts &amp; Wake-on-LAN</title>
+<title>{page_title}</title>
 <link rel="stylesheet" href="shared/theme.css">
 <style>
-  .form-grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px}}
   .host-meta{{display:flex;gap:12px;flex-wrap:wrap;font-size:.8rem;color:var(--omega-text-muted);background:rgba(0,0,0,.22);padding:8px 10px;border-radius:8px}}
   .host-meta strong{{color:var(--omega-text)}}
   .host-actions{{display:flex;gap:8px;flex-wrap:wrap}}
   .host-actions button{{flex:1;min-width:86px}}
-  label.fld{{display:flex;flex-direction:column;gap:4px;font-size:.78rem;color:var(--omega-text-muted)}}
+  label.fld{{display:flex;flex-direction:column;gap:4px;font-size:.78rem;color:var(--omega-text-muted);min-width:0}}
 </style>
 </head>
 <body>
 <div class="omega-container">
   <div class="omega-topbar">
     <a class="omega-back" href="/">← <span data-en="Back to Hub" data-es="Volver al Hub">Back to Hub</span></a>
-    <div class="omega-lang-switch">
-      <button id="lang-en" type="button" onclick="OmegaUI.setLang('en')">EN</button>
-      <button id="lang-es" type="button" onclick="OmegaUI.setLang('es')">ES</button>
+    <div class="omega-lang-switch" role="group" aria-label="Language">
+      <button id="lang-en" type="button">EN</button>
+      <button id="lang-es" type="button">ES</button>
     </div>
   </div>
   <header class="omega-header">
@@ -281,35 +298,77 @@ def _render_html(cfg: dict[str, Any]) -> str:
       <h1>⚡ <span data-en="Hosts & Wake-on-LAN" data-es="Equipos y Wake-on-LAN">Hosts &amp; Wake-on-LAN</span></h1>
       <p data-en="Manage LAN devices and send Wake-on-LAN magic packets (RFC1918 private IPs only)" data-es="Gestiona equipos de la red local y envía paquetes Wake-on-LAN (solo IPs privadas RFC1918)"></p>
     </div>
-    <button class="omega-btn omega-btn--ghost" type="button" onclick="loadHosts(true)">🔄 <span data-en="Probe All" data-es="Comprobar todos">Probe All</span></button>
+    <button id="probeAllBtn" class="omega-btn omega-btn--ghost" type="button">🔄 <span data-en="Probe All" data-es="Comprobar todos">Probe All</span></button>
   </header>
 
-  <section class="omega-card">
-    <div class="omega-card-header">
-      <strong id="formTitle" data-en="Add LAN Host" data-es="Añadir equipo LAN">Add LAN Host</strong>
-      <button id="cancelEditBtn" class="omega-btn omega-btn--ghost" type="button" hidden onclick="cancelEdit()" data-en="Cancel edit" data-es="Cancelar edición">Cancel edit</button>
-    </div>
-    <form id="hostForm" class="form-grid" onsubmit="saveHost(event)">
-      <input id="fEditId" type="hidden" value="">
-      <label class="fld"><span data-en="Name" data-es="Nombre">Name</span><input id="fName" class="omega-input" required maxlength="64" placeholder="Workstation"></label>
-      <label class="fld"><span data-en="Private IP (RFC1918)" data-es="IP Privada (RFC1918)">Private IP</span><input id="fIp" class="omega-input" required placeholder="192.168.1.50"></label>
-      <label class="fld"><span>MAC</span><input id="fMac" class="omega-input" required placeholder="AA:BB:CC:DD:EE:FF"></label>
-      <label class="fld"><span data-en="TCP Probe Port" data-es="Puerto TCP de prueba">TCP Probe Port</span><input id="fPort" class="omega-input" type="number" min="1" max="65535" value="22"></label>
-      <label class="fld"><span data-en="Notes (optional)" data-es="Notas (opcional)">Notes</span><input id="fNotes" class="omega-input" maxlength="160" placeholder="Desk PC"></label>
-      <div style="display:flex;align-items:flex-end"><button id="saveBtn" class="omega-btn" type="submit" style="width:100%" data-en="Create Host" data-es="Crear equipo">Create Host</button></div>
-    </form>
-  </section>
+  <main class="omega-main">
+    <section class="omega-card">
+      <div class="omega-card-header">
+        <strong id="formTitle" data-en="Add LAN Host" data-es="Añadir equipo LAN">Add LAN Host</strong>
+        <button id="cancelEditBtn" class="omega-btn omega-btn--ghost" type="button" hidden data-en="Cancel edit" data-es="Cancelar edición">Cancel edit</button>
+      </div>
+      <form id="hostForm" class="form-grid">
+        <input id="fEditId" type="hidden" value="">
+        <label class="fld"><span data-en="Name" data-es="Nombre">Name</span><input id="fName" class="omega-input" required maxlength="64" placeholder="{html.escape(ph_name)}" data-ph-en="Workstation" data-ph-es="Estación"></label>
+        <label class="fld"><span data-en="Private IP (RFC1918)" data-es="IP Privada (RFC1918)">Private IP</span><input id="fIp" class="omega-input" required placeholder="192.168.1.50"></label>
+        <label class="fld"><span>MAC</span><input id="fMac" class="omega-input" required placeholder="AA:BB:CC:DD:EE:FF"></label>
+        <label class="fld"><span data-en="TCP Probe Port" data-es="Puerto TCP de prueba">TCP Probe Port</span><input id="fPort" class="omega-input" type="number" min="1" max="65535" value="22"></label>
+        <label class="fld"><span data-en="Notes (optional)" data-es="Notas (opcional)">Notes</span><input id="fNotes" class="omega-input" maxlength="160" placeholder="{html.escape(ph_notes)}" data-ph-en="Desk PC" data-ph-es="PC escritorio"></label>
+        <div style="display:flex;align-items:flex-end"><button id="saveBtn" class="omega-btn" type="submit" style="width:100%" data-en="Create Host" data-es="Crear equipo">Create Host</button></div>
+      </form>
+    </section>
 
-  <div id="hostsGrid" class="omega-grid"></div>
+    <div id="hostsGrid" class="omega-grid"></div>
+  </main>
 </div>
 <script src="shared/common.js"></script>
 <script>
 const lang = OmegaUI.getLang("{lang}");
+const SERVER_NAME = {server_name_js};
+const NET_ERR = lang === "es" ? "Error de red" : "Network error";
+document.documentElement.lang = lang;
+document.title = SERVER_NAME + " · " + (lang === "es" ? "Equipos y Wake-on-LAN" : "Hosts & Wake-on-LAN");
 document.getElementById("lang-" + lang).classList.add("active");
+document.getElementById("lang-en").addEventListener("click", () => OmegaUI.setLang("en"));
+document.getElementById("lang-es").addEventListener("click", () => OmegaUI.setLang("es"));
 document.querySelectorAll("[data-en]").forEach(el => el.textContent = el.getAttribute("data-" + lang));
+document.querySelectorAll("[data-ph-en]").forEach(el => {{ el.placeholder = el.getAttribute("data-ph-" + lang) || el.placeholder; }});
 function esc(s){{return String(s||"").replace(/[&<>"']/g,m=>({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}}[m]));}}
 
 let currentHosts = [];
+
+function renderHosts() {{
+  const grid = document.getElementById("hostsGrid");
+  if (!currentHosts.length) {{
+    grid.innerHTML = `<div class="omega-card"><p style="color:var(--omega-text-muted)">${{lang==="es"?"No hay equipos configurados todavía. Añade uno arriba con su IP privada y dirección MAC.":"No LAN hosts configured yet. Add one above with its private IP and MAC address."}}</p></div>`;
+    return;
+  }}
+  const delAria = lang === "es" ? "Eliminar equipo" : "Delete host";
+  grid.innerHTML = currentHosts.map(h => {{
+    const st = h.status;
+    const badge = !st
+      ? `<span class="omega-badge omega-badge--muted">${{lang==="es"?"Sin comprobar":"Not checked"}}</span>`
+      : (st.online
+          ? `<span class="omega-badge omega-badge--green">${{lang==="es"?"En línea":"Online"}} (${{esc(st.method)}})</span>`
+          : `<span class="omega-badge omega-badge--red">${{lang==="es"?"Sin respuesta":"Offline"}}</span>`);
+    return `<div class="omega-card">
+      <div class="omega-card-header"><strong>🖥️ ${{esc(h.name)}}</strong>${{badge}}</div>
+      ${{h.notes ? `<p style="font-size:.82rem;color:var(--omega-text-muted)">${{esc(h.notes)}}</p>` : ""}}
+      <div class="host-meta">
+        <span>ID: <strong>${{esc(h.id)}}</strong></span>
+        <span>IP: <strong>${{esc(h.ip)}}</strong></span>
+        <span>MAC: <strong>${{esc(h.mac)}}</strong></span>
+        <span>TCP: <strong>:${{h.probe_port}}</strong></span>
+      </div>
+      <div class="host-actions">
+        <button type="button" class="omega-btn omega-btn--green" data-action="wake" data-id="${{esc(h.id)}}">⚡ ${{lang==="es"?"Despertar":"Wake"}}</button>
+        <button type="button" class="omega-btn omega-btn--ghost" data-action="probe" data-id="${{esc(h.id)}}">🔎 ${{lang==="es"?"Estado":"Probe"}}</button>
+        <button type="button" class="omega-btn omega-btn--ghost" data-action="edit" data-id="${{esc(h.id)}}">✏️ ${{lang==="es"?"Editar":"Edit"}}</button>
+        <button type="button" class="omega-btn omega-btn--red" data-action="delete" data-id="${{esc(h.id)}}" aria-label="${{esc(delAria + ' ' + h.name)}}" title="${{esc(delAria)}}">🗑️</button>
+      </div>
+    </div>`;
+  }}).join("");
+}}
 
 function startEdit(id) {{
   const h = currentHosts.find(x => x.id === id);
@@ -337,38 +396,13 @@ function cancelEdit() {{
 function loadHosts(probe) {{
   const url = probe ? "api/hosts?probe=1" : "api/hosts";
   OmegaUI.apiFetch(url).then(res => {{
-    if (!res.ok) return;
-    const grid = document.getElementById("hostsGrid");
-    currentHosts = res.data.hosts || [];
-    if (!currentHosts.length) {{
-      grid.innerHTML = `<div class="omega-card"><p style="color:var(--omega-text-muted)">${{lang==="es"?"No hay equipos configurados todavía. Añade uno arriba con su IP privada y dirección MAC.":"No LAN hosts configured yet. Add one above with its private IP and MAC address."}}</p></div>`;
+    if (!res.ok) {{
+      OmegaUI.toast((res.data && res.data.error) || NET_ERR);
       return;
     }}
-    grid.innerHTML = currentHosts.map(h => {{
-      const st = h.status;
-      const badge = !st
-        ? `<span class="omega-badge omega-badge--muted">${{lang==="es"?"Sin comprobar":"Not checked"}}</span>`
-        : (st.online
-            ? `<span class="omega-badge omega-badge--green">${{lang==="es"?"En línea":"Online"}} (${{esc(st.method)}})</span>`
-            : `<span class="omega-badge omega-badge--red">${{lang==="es"?"Sin respuesta":"Offline"}}</span>`);
-      return `<div class="omega-card">
-        <div class="omega-card-header"><strong>🖥️ ${{esc(h.name)}}</strong>${{badge}}</div>
-        ${{h.notes ? `<p style="font-size:.82rem;color:var(--omega-text-muted)">${{esc(h.notes)}}</p>` : ""}}
-        <div class="host-meta">
-          <span>ID: <strong>${{esc(h.id)}}</strong></span>
-          <span>IP: <strong>${{esc(h.ip)}}</strong></span>
-          <span>MAC: <strong>${{esc(h.mac)}}</strong></span>
-          <span>TCP: <strong>:${{h.probe_port}}</strong></span>
-        </div>
-        <div class="host-actions">
-          <button class="omega-btn omega-btn--green" onclick="wakeHost('${{esc(h.id)}}')">⚡ ${{lang==="es"?"Despertar":"Wake"}}</button>
-          <button class="omega-btn omega-btn--ghost" onclick="probeHost('${{esc(h.id)}}')">🔎 ${{lang==="es"?"Estado":"Probe"}}</button>
-          <button class="omega-btn omega-btn--ghost" onclick="startEdit('${{esc(h.id)}}')">✏️ ${{lang==="es"?"Editar":"Edit"}}</button>
-          <button class="omega-btn omega-btn--red" onclick="delHost('${{esc(h.id)}}')">🗑️</button>
-        </div>
-      </div>`;
-    }}).join("");
-  }}).catch(() => {{}});
+    currentHosts = res.data.hosts || [];
+    renderHosts();
+  }}).catch(() => OmegaUI.toast(NET_ERR));
 }}
 
 function saveHost(ev) {{
@@ -389,32 +423,65 @@ function saveHost(ev) {{
       OmegaUI.toast(editId ? (lang==="es"?"Equipo actualizado":"Host updated") : (lang==="es"?"Equipo creado":"Host created"));
       loadHosts(false);
     }} else {{
-      OmegaUI.toast(res.data.error || "Error");
+      OmegaUI.toast((res.data && res.data.error) || "Error");
     }}
-  }});
+  }}).catch(() => OmegaUI.toast(NET_ERR));
 }}
 
 function wakeHost(id) {{
   OmegaUI.apiFetch("api/hosts/" + encodeURIComponent(id) + "/wake", {{method: "POST", body: "{{}}"}})
-    .then(res => OmegaUI.toast(res.data.message || res.data.error || "Done"));
+    .then(res => OmegaUI.toast((res.data && (res.data.message || res.data.error)) || (res.ok ? "Done" : "Error")))
+    .catch(() => OmegaUI.toast(NET_ERR));
 }}
 
 function probeHost(id) {{
   OmegaUI.apiFetch("api/hosts/" + encodeURIComponent(id) + "/probe", {{method: "POST", body: "{{}}"}})
     .then(res => {{
-      if (res.ok) {{
-        const st = res.data.status || {{}};
-        OmegaUI.toast((st.online ? (lang==="es"?"En línea":"Online") : (lang==="es"?"Sin respuesta":"Offline")) + " (" + (st.method||"") + ")");
-        loadHosts(true);
+      if (!res.ok) {{
+        OmegaUI.toast((res.data && res.data.error) || (lang === "es" ? "Error al comprobar" : "Probe failed"));
+        return;
       }}
-    }});
+      const st = res.data.status || {{}};
+      const target = currentHosts.find(x => x.id === id);
+      if (target) {{
+        target.status = st;
+        renderHosts();
+      }}
+      OmegaUI.toast((st.online ? (lang==="es"?"En línea":"Online") : (lang==="es"?"Sin respuesta":"Offline")) + " (" + (st.method||"") + ")");
+    }})
+    .catch(() => OmegaUI.toast(NET_ERR));
 }}
 
 function delHost(id) {{
+  const target = currentHosts.find(x => x.id === id);
+  const label = target ? target.name : id;
+  const confirmMsg = lang === "es"
+    ? `¿Eliminar el equipo "${{label}}"?`
+    : `Delete host "${{label}}"?`;
+  if (!window.confirm(confirmMsg)) return;
   OmegaUI.apiFetch("api/hosts/" + encodeURIComponent(id), {{method: "DELETE"}}).then(res => {{
-    if (res.ok) {{ OmegaUI.toast(lang==="es"?"Equipo eliminado":"Host removed"); loadHosts(false); }}
-  }});
+    if (res.ok) {{
+      OmegaUI.toast(lang==="es"?"Equipo eliminado":"Host removed");
+      loadHosts(false);
+    }} else {{
+      OmegaUI.toast((res.data && res.data.error) || "Error");
+    }}
+  }}).catch(() => OmegaUI.toast(NET_ERR));
 }}
+
+document.getElementById("probeAllBtn").addEventListener("click", () => loadHosts(true));
+document.getElementById("cancelEditBtn").addEventListener("click", cancelEdit);
+document.getElementById("hostForm").addEventListener("submit", saveHost);
+document.getElementById("hostsGrid").addEventListener("click", ev => {{
+  const btn = ev.target.closest("button[data-action]");
+  if (!btn) return;
+  const id = btn.dataset.id || "";
+  const action = btn.dataset.action;
+  if (action === "wake") wakeHost(id);
+  else if (action === "probe") probeHost(id);
+  else if (action === "edit") startEdit(id);
+  else if (action === "delete") delHost(id);
+}});
 
 loadHosts(false);
 </script>
@@ -439,7 +506,7 @@ class HostsHandler(OmegaRequestHandler):
         if not enforce_hub_auth(self, paths=paths, is_api=path.startswith("/api/")):
             return
         if path in ("/", "/index.html"):
-            self.send_html(200, _render_html(cfg))
+            send_panel_html(self, _render_html(cfg))
             return
         if path == "/api/hosts":
             hosts = load_hosts(paths)

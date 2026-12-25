@@ -11,10 +11,12 @@ permissions:
 
 jobs:
   verify:
+    name: Verify (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
 
     steps:
       - name: Checkout repository
@@ -38,11 +40,41 @@ jobs:
             bash -n "$script"
           done
 
-      - name: Syntax-check shared JavaScript (when node is available)
-        run: |
-          if command -v node >/dev/null 2>&1; then
-            node --check omega_server/web/shared/common.js
-          fi
+      - name: Syntax-check shared JavaScript
+        run: node --check omega_server/web/shared/common.js
 
       - name: Run full unit, security, hygiene & isolated TLS integration tests
         run: python3 -m unittest discover -s tests -t . -v
+
+  caddy-integration:
+    name: Real Caddy v2 Parity Integration
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Caddy v2
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends caddy
+          command -v caddy
+          caddy version
+
+      - name: Run real Caddy v2 full Caddyfile adapt & parity integration tests (must execute, not skip)
+        run: |
+          set -euo pipefail
+          output="$(python3 -m unittest \
+            tests.unit.test_m9_hardening_regressions.TestM9HardeningRegressions.test_m9_f05_h4_m4_adguard_caddy_yaml_and_handler_hardening \
+            tests.integration.test_m8_caddy_and_lifecycle.TestM8EndToEndEnginesAndLifecycle.test_m8_full_parity_real_caddy_2_6_2 \
+            -v 2>&1)"
+          printf '%s\n' "$output"
+          if printf '%s\n' "$output" | grep -qi "skipped"; then
+            echo "ERROR: real Caddy v2 test was skipped instead of running against real Caddy." >&2
+            exit 1
+          fi

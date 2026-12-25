@@ -278,7 +278,8 @@ class TestM2IsolatedLinuxEndToEnd(unittest.TestCase):
                     self.assertNotEqual(conflict_proc.returncode, 0)
                     self.assertIn("Port conflict", conflict_proc.stdout)
             finally:
-                ctl("stop", "--no-manual-mark", check=False)
+                stop_proc = ctl("stop", "--no-manual-mark", "--verify-clean", check=False)
+                self.assertEqual(stop_proc.returncode, 0, f"stop --verify-clean failed:\n{stop_proc.stdout}\n{stop_proc.stderr}")
 
 
 if __name__ == "__main__":

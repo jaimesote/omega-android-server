@@ -1,0 +1,37 @@
+# Omega Server — User-Level systemd Unit (Linux)
+#
+# Install (no root required):
+#   mkdir -p ~/.config/systemd/user
+#   cp contrib/systemd/omega-server.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now omega-server.service
+#
+# Keep running after logout / start at boot:
+#   loginctl enable-linger "$USER"
+#
+# Note: Adjust %h/omega-server below if you cloned the repository elsewhere.
+# For periodic crash recovery and log rotation, pair with cron or a user timer
+# invoking `omega-ctl supervise` and `omega-ctl logrotate`.
+
+[Unit]
+Description=Omega Server — Modular HTTPS Home Server Control Plane
+Documentation=https://github.com/jaimesote/omega-android-server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=%h/omega-server
+Environment=OMEGA_REPO_DIR=%h/omega-server
+Environment=OMEGA_CONFIG_DIR=%h/.config/omega-server
+Environment=OMEGA_DATA_DIR=%h/.local/share/omega-server
+Environment=OMEGA_STATE_DIR=%h/.local/state/omega-server
+ExecStart=/usr/bin/env python3 %h/omega-server/bin/omega-ctl start
+ExecReload=/usr/bin/env python3 %h/omega-server/bin/omega-ctl restart
+ExecStop=/usr/bin/env python3 %h/omega-server/bin/omega-ctl stop --no-manual-mark --verify-clean
+TimeoutStartSec=30
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

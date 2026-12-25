@@ -20,6 +20,7 @@ from omega_server.core.config import OmegaPaths, load_config, resolve_paths
 from omega_server.core.registry import enabled_modules, module_port
 from omega_server.core.server import OmegaHTTPServer, OmegaRequestHandler
 from omega_server.core.tls import ensure_tls_certificate
+from omega_server.core.web_panel import PANEL_CSP
 from omega_server.modules.hub import write_hub_artifacts
 
 HOP_BY_HOP = frozenset({
@@ -54,20 +55,49 @@ class HubTLSProxyHandler(OmegaRequestHandler):
                 routes[mod.proxy_path.rstrip("/")] = port
         return routes
 
-    def _serve_static(self, path: str, paths: OmegaPaths) -> bool:
+    def _send_static_bytes(
+        self,
+        data: bytes,
+        content_type: str,
+        *,
+        cache: str,
+        head_only: bool,
+    ) -> None:
+        self.send_response(200)
+        self._send_security_headers(skip={"content-security-policy"})
+        self.send_header("Strict-Transport-Security", "max-age=31536000")
+        self.send_header("Content-Security-Policy", PANEL_CSP)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Cache-Control", cache)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if not head_only:
+            self.wfile.write(data)
+
+    def _serve_static(self, path: str, paths: OmegaPaths, *, head_only: bool = False) -> bool:
         if path in ("/", "/index.html"):
             idx = paths.hub_www_dir / "index.html"
             if not idx.is_file():
                 self.send_json(503, {"error": "Hub index not rendered."})
                 return True
-            self.send_html(200, idx.read_text(encoding="utf-8"), extra_headers={"Strict-Transport-Security": "max-age=31536000"})
+            self._send_static_bytes(
+                idx.read_bytes(),
+                "text/html; charset=utf-8",
+                cache="no-store",
+                head_only=head_only,
+            )
             return True
         if path in ("/shared/theme.css", "/shared/common.js"):
             fname = path.split("/")[-1]
             target = (paths.hub_www_dir / "shared" / fname).resolve()
             if target.is_file():
                 ctype = "text/css; charset=utf-8" if fname.endswith(".css") else "application/javascript; charset=utf-8"
-                self.send_bytes(200, target.read_bytes(), ctype, cache="public, max-age=300")
+                self._send_static_bytes(
+                    target.read_bytes(),
+                    ctype,
+                    cache="public, max-age=300",
+                    head_only=head_only,
+                )
                 return True
         return False
 
@@ -77,7 +107,7 @@ class HubTLSProxyHandler(OmegaRequestHandler):
         paths = self._paths()
         cfg = self._cfg()
 
-        if method == "GET" and self._serve_static(path, paths):
+        if method in ("GET", "HEAD") and self._serve_static(path, paths, head_only=(method == "HEAD")):
             return
 
         routes = self._routes(cfg)
@@ -107,20 +137,33 @@ class HubTLSProxyHandler(OmegaRequestHandler):
         if parsed.query:
             upstream_path = f"{upstream_path}?{parsed.query}"
 
+        te = (self.headers.get("Transfer-Encoding") or "").strip().lower()
+        if te:
+            if "chunked" in te:
+                self.send_json(411, {"error": "Length Required: Transfer-Encoding chunked is not supported."})
+            else:
+                self.send_json(501, {"error": "Transfer-Encoding is not supported."})
+            return
+
         body = b""
-        raw_len = self.headers.get("Content-Length", "0").strip()
-        if raw_len.isdigit() and int(raw_len) > 0:
+        raw_len_hdr = self.headers.get("Content-Length")
+        if raw_len_hdr is not None:
+            raw_len = raw_len_hdr.strip()
+            if not raw_len.isdigit():
+                self.send_json(400, {"error": "Invalid Content-Length."})
+                return
             length = int(raw_len)
             if length > self.max_body_bytes:
                 self.send_json(413, {"error": "Payload too large."})
                 return
-            body = self.rfile.read(length)
+            if length > 0:
+                body = self.rfile.read(length)
 
         # Strip any client-supplied X-Omega-Hub to block header spoofing, then inject trusted provenance
         fwd_headers: dict[str, str] = {}
         for k, v in self.headers.items():
             kl = k.lower()
-            if kl in HOP_BY_HOP or kl == HUB_HEADER.lower():
+            if kl in HOP_BY_HOP or kl == HUB_HEADER.lower() or kl == "content-length":
                 continue
             fwd_headers[k] = v
         fwd_headers[HUB_HEADER] = sec["provenance"].decode("ascii")
@@ -128,18 +171,24 @@ class HubTLSProxyHandler(OmegaRequestHandler):
 
         conn = http.client.HTTPConnection("127.0.0.1", backend_port, timeout=15)
         try:
-            conn.request(method, upstream_path, body=body if body else None, headers=fwd_headers)
+            req_body = body if (body or method in ("POST", "PUT")) else None
+            conn.request(method, upstream_path, body=req_body, headers=fwd_headers)
             resp = conn.getresponse()
             self.send_response(resp.status)
             self.send_header("Strict-Transport-Security", "max-age=31536000")
             has_content_len = False
+            has_csp = False
             for k, v in resp.getheaders():
                 kl = k.lower()
-                if kl in HOP_BY_HOP:
+                if kl in HOP_BY_HOP or kl == "strict-transport-security":
                     continue
                 if kl == "content-length":
                     has_content_len = True
+                if kl == "content-security-policy":
+                    has_csp = True
                 self.send_header(k, v)
+            if not has_csp:
+                self.send_header("Content-Security-Policy", PANEL_CSP)
             if not has_content_len:
                 self.send_header("Connection", "close")
                 self.close_connection = True

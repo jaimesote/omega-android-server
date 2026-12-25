@@ -28,6 +28,8 @@
       el = global.document.createElement("div");
       el.id = "omega-toast";
       el.className = "omega-toast";
+      el.setAttribute("role", "status");
+      el.setAttribute("aria-live", "polite");
       global.document.body.appendChild(el);
     }
     el.textContent = msg;
@@ -38,6 +40,22 @@
 
   function apiFetch(relPath, options) {
     var opts = Object.assign({ credentials: "same-origin", cache: "no-store" }, options || {});
+    if (typeof opts.body === "string") {
+      if (typeof global.Headers !== "undefined" && opts.headers instanceof global.Headers) {
+        var hdrs = new global.Headers(opts.headers);
+        if (!hdrs.has("content-type")) {
+          hdrs.set("Content-Type", "application/json");
+        }
+        opts.headers = hdrs;
+      } else {
+        var copy = Object.assign({}, opts.headers || {});
+        var hasCt = Object.keys(copy).some(function (k) { return k.toLowerCase() === "content-type"; });
+        if (!hasCt) {
+          copy["Content-Type"] = "application/json";
+        }
+        opts.headers = copy;
+      }
+    }
     return global.fetch(basePath() + relPath, opts).then(function (r) {
       if (r.status === 401) {
         global.location.href = "/";

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import errno
 import ipaddress
-import os
 import re
 import socket
 import struct
@@ -111,6 +110,24 @@ def get_interface_ipv4(interface: str) -> tuple[bool, str]:
         return False, ""
 
 
+def _get_interface_prefixlen(interface: str) -> int:
+    """Query IPv4 netmask via SIOCGIFNETMASK and convert to CIDR prefix length (fallback 24)."""
+    if not interface:
+        return 24
+    try:
+        import fcntl
+    except ImportError:
+        return 24
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            req = struct.pack("256s", interface.encode("utf-8", "ignore")[:15])
+            info = fcntl.ioctl(probe, 0x891B, req)  # SIOCGIFNETMASK
+            mask = socket.inet_ntoa(info[20:24])
+            return ipaddress.IPv4Network(f"0.0.0.0/{mask}").prefixlen
+    except (OSError, ValueError):
+        return 24
+
+
 def list_ipv4_interfaces() -> list[tuple[str, str, int]]:
     """List (iface, ipv4, prefixlen) tuples for non-loopback IPv4 interfaces."""
     found: list[tuple[str, str, int]] = []
@@ -131,6 +148,12 @@ def list_ipv4_interfaces() -> list[tuple[str, str, int]]:
                     found.append((iface, ip_str, prefix))
     except (OSError, subprocess.SubprocessError):
         pass
+    # Fallback when `ip addr` / NETLINK_ROUTE is blocked (e.g. Android 14 SELinux)
+    if not found:
+        for cand_iface in ("wlan0", "wlan1", "eth0", "eth1"):
+            checked, ip_str = get_interface_ipv4(cand_iface)
+            if checked and ip_str:
+                found.append((cand_iface, ip_str, _get_interface_prefixlen(cand_iface)))
     return found
 
 
@@ -187,7 +210,8 @@ def detect_lan_network(
     for cand_iface in filter(None, (preferred_interface, gw_iface, "wlan0", "eth0")):
         checked, ip_str = get_interface_ipv4(cand_iface)
         if checked and ip_str and _allowed(ip_str):
-            net = ipaddress.IPv4Interface(f"{ip_str}/24").network
+            prefix = _get_interface_prefixlen(cand_iface)
+            net = ipaddress.IPv4Interface(f"{ip_str}/{prefix}").network
             return {
                 "lan_ip": ip_str,
                 "lan_subnet": approved_subnet or str(net),
@@ -230,12 +254,14 @@ def is_port_in_use(port: int, host: str = "127.0.0.1", timeout: float = 0.25) ->
         return False
 
 
-def can_bind_port(port: int, host: str = "127.0.0.1") -> bool:
-    """Return True if we can currently bind a TCP socket on (host, port)."""
+def can_bind_port(port: int, host: str = "127.0.0.1", *, reuse_addr: bool = True) -> bool:
+    """Return True if we can currently bind and listen on (host, port) without conflict."""
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if reuse_addr:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind((host, int(port)))
+            sock.listen(1)
             return True
     except OSError:
         return False
@@ -255,7 +281,7 @@ def find_free_port(preferred: int, *, host: str = "127.0.0.1", reserved: Iterabl
         if exc.errno == errno.EADDRNOTAVAIL:
             bind_host = "0.0.0.0"
     for port in range(candidate, 65500):
-        if port not in taken and can_bind_port(port, bind_host) and not is_port_in_use(port, "127.0.0.1"):
+        if port not in taken and can_bind_port(port, bind_host, reuse_addr=False) and not is_port_in_use(port, "127.0.0.1"):
             return port
     raise RuntimeError(f"No free TCP port found starting from {preferred} on {host}")
 

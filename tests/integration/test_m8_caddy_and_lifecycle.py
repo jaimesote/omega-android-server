@@ -1,7 +1,7 @@
 """M8 end-to-end isolated Linux integration tests (Real Caddy 2.6.2 + python_tls parity, AdGuard binary/DNS, orphans, Range streaming).
 
 Runs strictly in temporary HOME directories on loopback ports with STRICT TLS verification.
-Never touches real devices, routers, kernel WireGuard interfaces, or ~/omega/Omega.
+Never touches real devices, routers, or kernel WireGuard interfaces.
 """
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ import http.server
 import json
 import os
 import shutil
+import signal
 import socket
 import ssl
 import stat
@@ -23,6 +24,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from installer.checks import _can_bind_udp_port
 from omega_server.core.auth import HUB_COOKIE_NAME, HUB_HEADER
 from omega_server.core.network import find_free_port
 
@@ -76,7 +78,7 @@ def _raw_https_with_sni(
     host_header: str,
     path: str,
     cafile: Path,
-    extra_headers: dict[str, str] | None = None,
+    extra_headers: dict[str, str] | list[tuple[str, str]] | None = None,
 ) -> tuple[int, dict[str, str], bytes]:
     ctx = ssl.create_default_context(cafile=str(cafile))
     ctx.check_hostname = True
@@ -84,7 +86,8 @@ def _raw_https_with_sni(
     with socket.create_connection((connect_ip, port), timeout=5) as raw_sock:
         with ctx.wrap_socket(raw_sock, server_hostname=server_hostname) as tls_sock:
             hdrs = [f"GET {path} HTTP/1.1", f"Host: {host_header}:{port}", "Connection: close"]
-            for k, v in (extra_headers or {}).items():
+            pairs = extra_headers.items() if isinstance(extra_headers, dict) else (extra_headers or [])
+            for k, v in pairs:
                 hdrs.append(f"{k}: {v}")
             tls_sock.sendall(("\r\n".join(hdrs) + "\r\n\r\n").encode("utf-8"))
             chunks: list[bytes] = []
@@ -128,8 +131,10 @@ captured_file = yaml_path.parent / "fake_adguard_captured.txt"
 
 class AdminH(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        cookies = self.headers.get_all("Cookie") or []
+        cookie_joined = "; ".join(c for c in cookies if c)
         captured_file.write_text(
-            f"COOKIE={self.headers.get('Cookie','')}\\nHUB={self.headers.get('X-Omega-Hub','')}\\n",
+            f"COOKIE={cookie_joined}\\nCOOKIES_JSON={__import__('json').dumps(cookies)}\\nHUB={self.headers.get('X-Omega-Hub','')}\\n",
             encoding="utf-8",
         )
         self.send_response(200)
@@ -199,17 +204,21 @@ class TestM8EndToEndEnginesAndLifecycle(unittest.TestCase):
             if extra_path_dir:
                 env["PATH"] = f"{extra_path_dir}:{env.get('PATH', '')}"
 
-            p_hub = find_free_port(22443, host="127.0.0.1")
-            p_ag = find_free_port(22444, host="127.0.0.1", reserved={p_hub})
-            p_dns = find_free_port(15335, host="127.0.0.1", reserved={p_hub, p_ag})
+            base_seed = 22400 if engine == "python_tls" else 22500
+            p_hub = find_free_port(base_seed, host="127.0.0.1")
+            p_ag = find_free_port(p_hub + 1, host="127.0.0.1", reserved={p_hub})
+            p_dns = 15335 if engine == "python_tls" else 15365
+            while p_dns in (p_hub, p_ag, 5353) or not _can_bind_udp_port(p_dns, "127.0.0.1"):
+                p_dns += 1
 
             try:
-                # 1. Full install with selected engine (caddy or python_tls) + real synthetic AdGuard binary
+                # 1. Full install with selected engine (caddy or python_tls) + isolated port base + synthetic AdGuard binary
                 inst = subprocess.run(
                     [
                         "bash", str(INSTALL_SH),
                         "--non-interactive", "--lang", "es", "--profile", "full",
-                        "--lan-ip", "127.0.0.1", "--hub-port", str(p_hub),
+                        "--lan-ip", "127.0.0.1", "--port-base", str(p_ag + 1),
+                        "--hub-port", str(p_hub),
                         "--adguard-https-port", str(p_ag), "--adguard-dns-port", str(p_dns),
                         "--engine", engine, "--pin", "739150",
                         "--setup-autostart", "--start", "--json",
@@ -230,6 +239,12 @@ class TestM8EndToEndEnginesAndLifecycle(unittest.TestCase):
                 strict_ctx.check_hostname = True
                 strict_ctx.verify_mode = ssl.CERT_REQUIRED
                 base = f"https://127.0.0.1:{p_hub}"
+
+                # Hub security header parity: X-Frame-Options MUST be DENY on both Caddy and python_tls
+                c_idx, h_idx, _ = _https_req(f"{base}/", ctx=strict_ctx)
+                self.assertEqual(c_idx, 200)
+                xfo = next((v for k, v in h_idx.items() if k.lower() == "x-frame-options"), "")
+                self.assertEqual(xfo.upper(), "DENY", f"[{engine}] Expected X-Frame-Options: DENY, got {xfo!r}")
 
                 # 2. F1: Hub SSO login MUST return 200 on BOTH Caddy 2.6.2 AND python_tls!
                 code_login, login_hdrs, login_body = _https_req(
@@ -334,23 +349,92 @@ class TestM8EndToEndEnginesAndLifecycle(unittest.TestCase):
                 )
                 self.assertEqual(st_421, 421, f"[{engine}] AdGuard wrong Host did not return 421")
 
-                # Correct hostname -> strips __Host-omega_sess & X-Omega-Hub, keeps agh_session!
-                st_ag_ok, _, ag_body = _raw_https_with_sni(
+                # Correct hostname -> strips __Host-omega_sess & X-Omega-Hub across all cookie edge cases, preserves agh_session!
+                cap_file = home / ".config" / "omega-server" / "fake_adguard_captured.txt"
+                cookie_matrix: list[tuple[str, list[tuple[str, str]], list[str], list[str]]] = [
+                    (
+                        "hub_first_then_agh",
+                        [("Cookie", f"{HUB_COOKIE_NAME}=secret-hub; agh_session=keep-adguard"), (HUB_HEADER, "spoofed-hub")],
+                        ["agh_session=keep-adguard"],
+                        [f"{HUB_COOKIE_NAME}=", "secret-hub", "^;\\s*"],
+                    ),
+                    (
+                        "agh_first_then_dup_hub",
+                        [("Cookie", f"agh_session=keep-adguard; {HUB_COOKIE_NAME}=s1; {HUB_COOKIE_NAME}=s2")],
+                        ["agh_session=keep-adguard"],
+                        [f"{HUB_COOKIE_NAME}=", "s1", "s2"],
+                    ),
+                    (
+                        "only_agh_cookie",
+                        [("Cookie", "agh_session=solo-adguard")],
+                        ["agh_session=solo-adguard"],
+                        [HUB_COOKIE_NAME, "^;\\s*"],
+                    ),
+                    (
+                        "only_hub_cookie",
+                        [("Cookie", f"{HUB_COOKIE_NAME}=only-hub")],
+                        ["COOKIE=\n"],
+                        [HUB_COOKIE_NAME, "only-hub", "^;\\s*"],
+                    ),
+                    (
+                        "no_cookie_header",
+                        [],
+                        ["COOKIE=\n"],
+                        [HUB_COOKIE_NAME, "^;\\s*"],
+                    ),
+                    (
+                        "prefix_and_suffix_collision",
+                        [("Cookie", f"my{HUB_COOKIE_NAME}=keep1; {HUB_COOKIE_NAME}_extra=keep2; {HUB_COOKIE_NAME}=drop; agh_session=keep3")],
+                        [f"my{HUB_COOKIE_NAME}=keep1", f"{HUB_COOKIE_NAME}_extra=keep2", "agh_session=keep3"],
+                        [f"{HUB_COOKIE_NAME}=drop"],
+                    ),
+                    # Multiple Cookie header lines sent over an HTTP/1.1 TLS socket (validates
+                    # repeated-header combining/stripping in both Caddy and python_tls; not native HTTP/2 HPACK).
+                    (
+                        "multiple_cookie_headers_http11",
+                        [("Cookie", f"{HUB_COOKIE_NAME}=secret-multi-hdr"), ("Cookie", "agh_session=keep-multi-hdr")],
+                        ["agh_session=keep-multi-hdr"],
+                        [f"{HUB_COOKIE_NAME}=", "secret-multi-hdr"],
+                    ),
+                ]
+                for case_name, req_hdrs, must_have, must_not_have in cookie_matrix:
+                    st_ag_ok, _, ag_body = _raw_https_with_sni(
+                        "127.0.0.1", p_ag,
+                        server_hostname="adguard.omega.local",
+                        host_header="adguard.omega.local",
+                        path="/control/status",
+                        cafile=ag_cert,
+                        extra_headers=req_hdrs,
+                    )
+                    self.assertEqual(st_ag_ok, 200, f"[{engine}:{case_name}] AdGuard valid host returned {st_ag_ok}: {ag_body}")
+                    cap_txt = cap_file.read_text(encoding="utf-8")
+                    self.assertIn("HUB=\n", cap_txt, f"[{engine}:{case_name}] X-Omega-Hub leaked to AdGuard: {cap_txt}")
+                    for expected_tok in must_have:
+                        self.assertIn(expected_tok, cap_txt, f"[{engine}:{case_name}] Missing {expected_tok!r}: {cap_txt}")
+                    for forbidden_tok in must_not_have:
+                        self.assertNotIn(forbidden_tok, cap_txt, f"[{engine}:{case_name}] Forbidden {forbidden_tok!r} present: {cap_txt}")
+
+                # Verify 503 bilingual HTML when AdGuardHome upstream is stopped on BOTH Caddy AND python_tls!
+                for bpid in ag_st["backend"]["pids"]:
+                    os.kill(int(bpid), signal.SIGTERM)
+                deadline_down = time.monotonic() + 4.0
+                while time.monotonic() < deadline_down:
+                    if not any(Path(f"/proc/{int(bpid)}").exists() for bpid in ag_st["backend"]["pids"]):
+                        break
+                    time.sleep(0.1)
+                st_503, hdrs_503, body_503 = _raw_https_with_sni(
                     "127.0.0.1", p_ag,
                     server_hostname="adguard.omega.local",
                     host_header="adguard.omega.local",
                     path="/control/status",
                     cafile=ag_cert,
-                    extra_headers={
-                        "Cookie": f"{HUB_COOKIE_NAME}=secret-hub; agh_session=keep-adguard",
-                        HUB_HEADER: "spoofed-hub",
-                    },
                 )
-                self.assertEqual(st_ag_ok, 200, f"[{engine}] AdGuard valid host returned {st_ag_ok}: {ag_body}")
-                cap_txt = (home / ".config" / "omega-server" / "fake_adguard_captured.txt").read_text(encoding="utf-8")
-                self.assertNotIn(HUB_COOKIE_NAME, cap_txt, f"[{engine}] Hub cookie leaked to AdGuard: {cap_txt}")
-                self.assertIn("agh_session=keep-adguard", cap_txt, f"[{engine}] AdGuard cookie damaged: {cap_txt}")
-                self.assertIn("HUB=\n", cap_txt, f"[{engine}] X-Omega-Hub leaked to AdGuard: {cap_txt}")
+                self.assertEqual(st_503, 503, f"[{engine}] Expected 503 when upstream stopped, got {st_503}")
+                self.assertIn("text/html", hdrs_503.get("content-type", ""), f"[{engine}] 503 headers: {hdrs_503}")
+                self.assertIn(b"AdGuard Home no disponible", body_503)
+                # Restart AdGuardHome binary so subsequent steps verify running stack
+                up_ag = subprocess.run([sys.executable, str(CTL), "start", "adguard"], env=env, capture_output=True, text=True, timeout=20)
+                self.assertEqual(up_ag.returncode, 0, f"[{engine}] restart adguard failed:\n{up_ag.stdout}\n{up_ag.stderr}")
 
                 # 8. F2: Custom AdGuardHome.yaml preserved across render, restart, update & boot!
                 ag_yaml = home / ".config" / "omega-server" / "AdGuardHome.yaml"
@@ -397,7 +481,13 @@ class TestM8EndToEndEnginesAndLifecycle(unittest.TestCase):
                         orphan_proc.kill()
                     orphan_proc.wait(timeout=3)
             finally:
-                subprocess.run([sys.executable, str(CTL), "stop", "--no-manual-mark"], env=env, capture_output=True, text=True)
+                stop_proc = subprocess.run(
+                    [sys.executable, str(CTL), "stop", "--no-manual-mark", "--verify-clean"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(stop_proc.returncode, 0, f"[{engine}] stop --verify-clean failed:\n{stop_proc.stdout}\n{stop_proc.stderr}")
 
     def test_m8_full_parity_python_tls(self) -> None:
         self._run_engine_parity_scenario("python_tls")
@@ -431,7 +521,8 @@ class TestM8EndToEndEnginesAndLifecycle(unittest.TestCase):
                         "bash", str(INSTALL_SH),
                         "--non-interactive", "--lang", "en",
                         "--modules", "hub,services,monitor,telegram_bot",
-                        "--lan-ip", "127.0.0.1", "--hub-port", str(p_hub),
+                        "--lan-ip", "127.0.0.1", "--port-base", str(p_hub + 1),
+                        "--hub-port", str(p_hub),
                         "--engine", "python_tls", "--pin", "739150", "--start", "--json",
                     ],
                     env=env, capture_output=True, text=True, timeout=30,
@@ -443,7 +534,13 @@ class TestM8EndToEndEnginesAndLifecycle(unittest.TestCase):
                 self.assertFalse(data["ok"])
                 self.assertIn("telegram_bot", data["failed_starts"])
             finally:
-                subprocess.run([sys.executable, str(CTL), "stop", "--no-manual-mark"], env=env, capture_output=True, text=True)
+                stop_proc = subprocess.run(
+                    [sys.executable, str(CTL), "stop", "--no-manual-mark", "--verify-clean"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(stop_proc.returncode, 0, f"stop --verify-clean failed:\n{stop_proc.stdout}\n{stop_proc.stderr}")
 
     def test_m8_uninstall_aborts_purge_when_stop_fails(self) -> None:
         """Finding #5: uninstall.sh --purge-data MUST abort and preserve data if stop cannot be guaranteed."""

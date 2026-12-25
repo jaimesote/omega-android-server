@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import signal
 import sys
 import threading
@@ -10,9 +11,39 @@ from typing import Any
 
 from omega_server.core.auth import hub_gate
 from omega_server.core.config import OmegaPaths, load_config, resolve_paths
+from omega_server.core.i18n import normalize_lang
 from omega_server.core.server import OmegaHTTPServer, OmegaRequestHandler
 
 SHARED_WEB_DIR = Path(__file__).resolve().parents[1] / "web" / "shared"
+PANEL_CSP = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "media-src 'self'; "
+    "connect-src 'self'; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "frame-ancestors 'none'"
+)
+
+
+def localized_panel_title(cfg: dict[str, Any], title_en: str, title_es: str) -> str:
+    """Return an HTML-escaped localized `<title>` value (`<Server Name> · <Panel>`)."""
+    lang = normalize_lang(cfg.get("language"))
+    server_name = str(cfg.get("server_name") or "Omega Server")
+    panel = title_es if lang == "es" else title_en
+    return html.escape(f"{server_name} · {panel}")
+
+
+def wrap_main_landmark(content_html: str) -> str:
+    """Wrap panel body sections in an accessible `<main>` landmark."""
+    return f'<main class="omega-main">\n{content_html}\n</main>'
+
+
+def send_panel_html(handler: OmegaRequestHandler, html_text: str, status: int = 200) -> None:
+    """Send panel HTML with consistent Content-Security-Policy header."""
+    handler.send_html(status, html_text, extra_headers={"Content-Security-Policy": PANEL_CSP})
 
 
 def serve_shared_asset(handler: OmegaRequestHandler, path: str) -> bool:

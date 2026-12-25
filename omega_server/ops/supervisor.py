@@ -108,6 +108,14 @@ def supervise_once(paths: OmegaPaths | None = None) -> dict[str, Any]:
         "skipped_unconfigured": [],
         "errors": [],
     }
+    if (p.state_dir / "uninstalled.flag").exists():
+        report["ok"] = True
+        report["skipped"] = "uninstalled"
+        return report
+    if not bool((cfg.get("ops") or {}).get("supervisor_enabled", True)):
+        report["ok"] = True
+        report["skipped"] = "supervisor_disabled"
+        return report
 
     with named_lock("supervisor", p, blocking=False) as acquired:
         if not acquired:
@@ -146,10 +154,24 @@ def supervise_once(paths: OmegaPaths | None = None) -> dict[str, Any]:
                         terminate_pids(pids[1:])
                         report["deduplicated"].append({"module": "adguard", "killed": pids[1:]})
                         pids = pids[:1]
+                    ag_host = (cfg.get("network") or {}).get("lan_ip") or "127.0.0.1"
+                    ag_port = module_port(cfg, "adguard")
+                    ag_port_up = is_port_in_use(ag_port, ag_host) if ag_port else False
                     if not pids:
+                        if ag_port and ag_port_up:
+                            report["errors"].append(f"adguard: port {ag_host}:{ag_port} occupied by unknown process")
+                            continue
                         ok, msg = start_service("adguard", cfg, p)
                         if ok:
                             report["started"].append("adguard")
+                        else:
+                            report["errors"].append(f"adguard: {msg}")
+                        continue
+                    if ag_port and not ag_port_up:
+                        terminate_pids(pids)
+                        ok, msg = start_service("adguard", cfg, p)
+                        if ok:
+                            report["recovered_hung"].append("adguard")
                         else:
                             report["errors"].append(f"adguard: {msg}")
                         continue

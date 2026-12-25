@@ -127,13 +127,24 @@ def detect_capabilities(*, check_root: bool = True) -> DeviceCapabilities:
     if is_android:
         _, brand = _run_quick(["getprop", "ro.product.brand"])
         _, model = _run_quick(["getprop", "ro.product.model"])
-        device_model = f"{brand.capitalize()} {model}".strip() or "Android Device"
+        brand_s = brand.strip()
+        model_s = model.strip()
+        if brand_s and model_s:
+            if model_s.lower().startswith(brand_s.lower()):
+                device_model = model_s
+            else:
+                device_model = f"{brand_s.capitalize()} {model_s}"
+        else:
+            device_model = model_s or brand_s.capitalize() or "Android Device"
         os_name = f"Android {android_ver}" if android_ver else "Android"
     else:
         device_model = platform.node() or "Linux Host"
         os_name = _read_os_release() or f"{platform.system()} {platform.release()}"
 
-    kernel = platform.release()
+    try:
+        kernel = os.uname().release
+    except (AttributeError, OSError):
+        kernel = platform.release()
     arch = normalize_arch()
     cores = os.cpu_count() or 1
     has_root = probe_root_available() if check_root else False
@@ -156,6 +167,7 @@ def detect_capabilities(*, check_root: bool = True) -> DeviceCapabilities:
         "git",
     )
     binaries = {name: bool(shutil.which(name)) for name in bins_to_check}
+    binaries["adguardhome"] = bool(shutil.which("AdGuardHome") or shutil.which("adguardhome"))
 
     can_thermals = any(
         _is_readable(str(z / "temp"))

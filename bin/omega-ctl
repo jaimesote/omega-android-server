@@ -6,9 +6,11 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import os
 import shutil
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -16,7 +18,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from omega_server import __version__  # noqa: E402
-from omega_server.core.auth import generate_hub_keys, init_session_epoch, set_pin  # noqa: E402
+from omega_server.core.auth import generate_hub_keys, init_session_epoch, set_pin, validate_pin_format  # noqa: E402
 from omega_server.core.config import load_config, resolve_paths, save_config  # noqa: E402
 from omega_server.core.registry import MODULES, MODULES_BY_ID, PROFILES, enabled_modules, profile_module_ids  # noqa: E402
 from omega_server.core.tls import ensure_tls_certificate  # noqa: E402
@@ -27,6 +29,7 @@ from omega_server.modules.services import (  # noqa: E402
     find_orphan_disabled_processes,
     list_services_status,
     restart_service,
+    service_status,
     start_service,
     stop_all_instance_services,
     stop_service,
@@ -34,10 +37,40 @@ from omega_server.modules.services import (  # noqa: E402
 from omega_server.modules.telegram_bot import telegram_config_status  # noqa: E402
 from omega_server.modules.watchers import WATCHER_NAMES, run_watcher_once  # noqa: E402
 from omega_server.modules.wireguard import reconcile_interface, sweep_expired_guests  # noqa: E402
-from omega_server.ops.backup import create_backup  # noqa: E402
+from omega_server.ops.backup import create_backup, restore_backup  # noqa: E402
 from omega_server.ops.diagnostics import run_doctor  # noqa: E402
 from omega_server.ops.logrotate import rotate_logs  # noqa: E402
 from omega_server.ops.supervisor import supervise_once  # noqa: E402
+
+
+def _resolve_pin_input(args: argparse.Namespace, *, min_length: int, prompt_label: str) -> tuple[str | None, str]:
+    if getattr(args, "pin_stdin", False):
+        raw = sys.stdin.readline()
+        if raw.endswith("\r\n"):
+            raw = raw[:-2]
+        elif raw.endswith("\n"):
+            raw = raw[:-1]
+        if not raw:
+            return None, "No PIN received on stdin."
+        return raw, ""
+    if getattr(args, "pin", ""):
+        return str(args.pin), ""
+    env_pin = os.environ.get("OMEGA_PIN", "")
+    if env_pin:
+        return env_pin, ""
+    p1 = getpass.getpass(f"{prompt_label} (min {min_length} chars, no leading/trailing spaces): ")
+    p2 = getpass.getpass("Confirm Hub PIN: ")
+    if p1 != p2:
+        return None, "PINs do not match."
+    return p1, ""
+
+
+def _restart_hub_if_running(cfg: dict, paths) -> tuple[bool, bool, str]:
+    hub_st = service_status("hub", cfg, paths)
+    if not (hub_st["active"] or hub_st["pids"]):
+        return False, True, "Hub is not currently running."
+    ok, msg = restart_service("hub", cfg, paths)
+    return True, ok, msg
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
@@ -64,15 +97,16 @@ def _cmd_init(args: argparse.Namespace) -> int:
             if isinstance(mcfg, dict) and mid in MODULES_BY_ID:
                 mcfg["enabled"] = mid in chosen
 
-    pin = args.pin
-    if not pin:
-        p1 = getpass.getpass("Create Hub PIN (min 6 chars, no leading/trailing spaces): ")
-        p2 = getpass.getpass("Confirm Hub PIN: ")
-        if p1 != p2:
-            print("PINs do not match.", file=sys.stderr)
-            return 1
-        pin = p1
-    ok_pin, msg_pin = set_pin(pin, paths=paths)
+    min_length = int((cfg.get("security") or {}).get("pin_min_length", 6))
+    pin, pin_err = _resolve_pin_input(args, min_length=min_length, prompt_label="Create Hub PIN")
+    if pin is None:
+        print(pin_err, file=sys.stderr)
+        return 1
+    ok_fmt, msg_fmt = validate_pin_format(pin, min_length=min_length)
+    if not ok_fmt:
+        print(msg_fmt, file=sys.stderr)
+        return 1
+    ok_pin, msg_pin = set_pin(pin, paths=paths, min_length=min_length)
     if not ok_pin:
         print(msg_pin, file=sys.stderr)
         return 1
@@ -149,6 +183,7 @@ def _cmd_restart(args: argparse.Namespace) -> int:
     paths = resolve_paths()
     cfg = load_config(paths)
     targets = [args.module] if args.module else [m.id for m in enabled_modules(cfg, only_implemented=True)]
+    targets = sorted(targets, key=lambda mid: 1 if mid == "hub" else 0)
     rc = 0
     for mid in targets:
         if mid == "telegram_bot" and not args.module and not telegram_config_status(cfg, paths)["configured"]:
@@ -163,9 +198,15 @@ def _cmd_restart(args: argparse.Namespace) -> int:
 
 def _cmd_boot(_args: argparse.Namespace) -> int:
     paths = resolve_paths()
+    if (paths.state_dir / "uninstalled.flag").exists():
+        print("[SKIP] Omega Server is marked uninstalled; re-run ./install.sh to re-enable boot startup.")
+        return 0
     cfg = load_config(paths)
     if shutil.which("termux-wake-lock"):
-        subprocess.run(["termux-wake-lock"], capture_output=True, timeout=5)
+        try:
+            subprocess.run(["termux-wake-lock"], capture_output=True, timeout=5)
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f"[warn] termux-wake-lock failed (continuing boot): {exc}", file=sys.stderr)
     init_session_epoch(paths, force_rotate=True)
     write_hub_artifacts(cfg, paths)
     return _cmd_start(argparse.Namespace(module=None))
@@ -211,25 +252,34 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
 
 def _cmd_set_pin(args: argparse.Namespace) -> int:
     paths = resolve_paths()
-    pin = args.pin
-    if not pin:
-        p1 = getpass.getpass("New Hub PIN (min 6 chars, no leading/trailing spaces): ")
-        p2 = getpass.getpass("Confirm Hub PIN: ")
-        if p1 != p2:
-            print("PINs do not match.", file=sys.stderr)
-            return 1
-        pin = p1
-    ok, msg = set_pin(pin, paths=paths)
+    cfg = load_config(paths)
+    min_length = int((cfg.get("security") or {}).get("pin_min_length", 6))
+    pin, pin_err = _resolve_pin_input(args, min_length=min_length, prompt_label="New Hub PIN")
+    if pin is None:
+        print(pin_err, file=sys.stderr)
+        return 1
+    ok_fmt, msg_fmt = validate_pin_format(pin, min_length=min_length)
+    if not ok_fmt:
+        print(msg_fmt, file=sys.stderr)
+        return 1
+    ok, msg = set_pin(pin, paths=paths, min_length=min_length)
     print(msg)
     return 0 if ok else 1
 
 
-def _cmd_rotate_key(_args: argparse.Namespace) -> int:
+def _cmd_rotate_key(args: argparse.Namespace) -> int:
     paths = resolve_paths()
     cfg = load_config(paths)
     generate_hub_keys(paths, rotate=True)
     write_hub_artifacts(cfg, paths)
-    print("Rotated Hub SSO keys & session epoch (all existing sessions invalidated). Restart 'hub' to apply provenance.")
+    if getattr(args, "no_restart", False):
+        print("Rotated Hub SSO keys & session epoch (all existing sessions invalidated). Skipped Hub restart (--no-restart).")
+        return 0
+    restarted, ok_r, msg_r = _restart_hub_if_running(cfg, paths)
+    if restarted:
+        print(f"Rotated Hub SSO keys & session epoch (all existing sessions invalidated). Hub restart: [{'OK' if ok_r else 'ERR'}] {msg_r}")
+        return 0 if ok_r else 1
+    print("Rotated Hub SSO keys & session epoch (all existing sessions invalidated). Hub is stopped; new provenance applies on next start.")
     return 0
 
 
@@ -248,6 +298,10 @@ def _cmd_modules(args: argparse.Namespace) -> int:
         mods.setdefault(args.enable, {})["enabled"] = True
         save_config(cfg, paths)
         write_hub_artifacts(cfg, paths)
+        restarted, ok_r, msg_r = _restart_hub_if_running(cfg, paths)
+        if restarted:
+            print(f"Enabled '{args.enable}', regenerated Hub config, and restarted Hub: [{'OK' if ok_r else 'ERR'}] {msg_r}")
+            return 0 if ok_r else 1
         print(f"Enabled '{args.enable}' and regenerated Hub config.")
         return 0
     if args.disable:
@@ -265,6 +319,10 @@ def _cmd_modules(args: argparse.Namespace) -> int:
         mods.setdefault(args.disable, {})["enabled"] = False
         save_config(cfg, paths)
         write_hub_artifacts(cfg, paths)
+        restarted, ok_r, msg_r = _restart_hub_if_running(cfg, paths)
+        if restarted:
+            print(f"Stopped and disabled '{args.disable}', regenerated Hub config, and restarted Hub: [{'OK' if ok_r else 'ERR'}] {msg_r}")
+            return 0 if ok_r else 1
         print(f"Stopped and disabled '{args.disable}' and regenerated Hub config.")
         return 0
     for m in MODULES:
@@ -272,6 +330,28 @@ def _cmd_modules(args: argparse.Namespace) -> int:
         flag = "ON " if (en and m.implemented) else ("---" if not m.implemented else "off")
         stage = f"[{m.milestone}{'' if m.implemented else ' planned'}]"
         print(f"  [{flag}] {m.id:<16} {stage:<14} {m.name_en}")
+    return 0
+
+
+def _cmd_restore(args: argparse.Namespace) -> int:
+    paths = resolve_paths()
+    try:
+        res = restore_backup(Path(args.archive), paths=paths, dry_run=bool(args.dry_run))
+    except (FileNotFoundError, ValueError, tarfile.TarError, OSError) as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0
+    mode_lbl = "DRY-RUN" if res["dry_run"] else "RESTORED"
+    print(f"[{mode_lbl}] {len(res['restored'])} file(s) from {res['archive']}")
+    if res.get("safety_backup"):
+        print(f"  Safety backup : {res['safety_backup']}")
+    for item in res["restored"]:
+        print(f"  - {item}")
     return 0
 
 
@@ -289,7 +369,7 @@ def _cmd_watch(args: argparse.Namespace) -> int:
     targets = list(WATCHER_NAMES) if args.name == "all" else [args.name]
     results: dict[str, object] = {}
     for wname in targets:
-        results[wname] = run_watcher_once(wname, cfg=cfg, paths=paths)
+        results[wname] = run_watcher_once(wname, cfg=cfg, paths=paths, force=bool(getattr(args, "force", False)))
     print(json.dumps(results, indent=2, ensure_ascii=False))
     return 0
 
@@ -351,6 +431,7 @@ def main(argv: list[str] | None = None) -> int:
     p_init.add_argument("--lang", choices=("en", "es"), default="en")
     p_init.add_argument("--server-name", default="Omega Server")
     p_init.add_argument("--pin", default="")
+    p_init.add_argument("--pin-stdin", action="store_true", help="Read Hub PIN from stdin (avoids exposing PIN in argv)")
     p_init.set_defaults(func=_cmd_init)
 
     p_start = sub.add_parser("start", help="Start enabled modules (or one module)")
@@ -381,9 +462,11 @@ def main(argv: list[str] | None = None) -> int:
 
     p_pin = sub.add_parser("set-pin", help="Set or update the Hub PIN")
     p_pin.add_argument("--pin", default="")
+    p_pin.add_argument("--pin-stdin", action="store_true", help="Read Hub PIN from stdin (avoids exposing PIN in argv)")
     p_pin.set_defaults(func=_cmd_set_pin)
 
     p_rot = sub.add_parser("rotate-hub-key", help="Rotate Hub SSO keys & session epoch")
+    p_rot.add_argument("--no-restart", action="store_true", help="Do not automatically restart running Hub after rotation")
     p_rot.set_defaults(func=_cmd_rotate_key)
 
     p_mod = sub.add_parser("modules", help="List, enable, or disable modules (stops before disabling)")
@@ -404,8 +487,15 @@ def main(argv: list[str] | None = None) -> int:
     p_bk.add_argument("--include-secrets", action="store_true")
     p_bk.set_defaults(func=lambda a: (print(create_backup(include_secrets=a.include_secrets)) or 0))
 
+    p_rst = sub.add_parser("restore", help="Validate and restore a local Omega Server backup archive")
+    p_rst.add_argument("archive", help="Path to backup .tar.gz archive")
+    p_rst.add_argument("--dry-run", action="store_true", help="Validate archive and show planned files without modifying disk")
+    p_rst.add_argument("--json", action="store_true", help="Emit structured JSON output")
+    p_rst.set_defaults(func=_cmd_restore)
+
     p_watch = sub.add_parser("watch", help="Run one pass of a watcher (or 'all')")
     p_watch.add_argument("name", choices=(*WATCHER_NAMES, "all"))
+    p_watch.add_argument("--force", action="store_true", help="Force immediate daily_report send regardless of schedule/enabled flag")
     p_watch.set_defaults(func=_cmd_watch)
 
     p_wgs = sub.add_parser("wg-sweep", help="Sweep expired WireGuard guest peers")

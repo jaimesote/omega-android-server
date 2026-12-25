@@ -40,9 +40,27 @@ from omega_server.core.server import OmegaHTTPServer, OmegaRequestHandler
 from omega_server.core.tls import ensure_tls_certificate
 
 HOSTNAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
+ADGUARD_CSP = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "font-src 'self' data:; "
+    "connect-src 'self'; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "frame-ancestors 'self'"
+)
 HOP_BY_HOP = frozenset({
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
     "te", "trailers", "transfer-encoding", "upgrade", "host",
+})
+_OVERRIDDEN_RESP_HDRS = frozenset({
+    "content-length",
+    "strict-transport-security",
+    "x-content-type-options",
+    "x-frame-options",
+    "referrer-policy",
 })
 
 
@@ -165,11 +183,23 @@ def _is_valid_yaml_like(text: str) -> bool:
     return has_key
 
 
+def _detect_section_child_indent(lines: list[str], sec_start: int, sec_end: int) -> str:
+    """Detect exact direct-child indentation of a top-level YAML mapping section."""
+    for j in range(sec_start + 1, sec_end):
+        ln = lines[j]
+        stripped = ln.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        m = re.match(r"^(\s+)\S", ln)
+        if m:
+            return m.group(1)
+    return "  "
+
+
 def _update_yaml_section_scalar(lines: list[str], section: str, key: str, value: str) -> list[str]:
-    """Update or insert `  <key>: <value>` inside a top-level YAML mapping `<section>:` without losing other lines."""
+    """Update or insert direct-child `<key>: <value>` inside top-level `<section>:` without touching nested subsections."""
     sec_re = re.compile(rf"^{re.escape(section)}\s*:\s*(?:#.*)?$")
     top_re = re.compile(r"^[A-Za-z0-9_.-]+\s*:")
-    key_re = re.compile(rf"^(\s{{2,}}){re.escape(key)}\s*:")
 
     out = list(lines)
     sec_start = -1
@@ -190,22 +220,21 @@ def _update_yaml_section_scalar(lines: list[str], section: str, key: str, value:
             sec_end = j
             break
 
+    child_indent = _detect_section_child_indent(out, sec_start, sec_end)
+    key_re = re.compile(rf"^{re.escape(child_indent)}{re.escape(key)}\s*:")
     for j in range(sec_start + 1, sec_end):
-        m = key_re.match(out[j])
-        if m:
-            indent = m.group(1)
-            out[j] = f"{indent}{key}: {value}"
+        if key_re.match(out[j]):
+            out[j] = f"{child_indent}{key}: {value}"
             return out
 
-    out.insert(sec_start + 1, f"  {key}: {value}")
+    out.insert(sec_start + 1, f"{child_indent}{key}: {value}")
     return out
 
 
 def _update_yaml_section_list(lines: list[str], section: str, key: str, items: list[str]) -> list[str]:
-    """Update or insert a list `  <key>:\n    - item` inside `<section>:` while preserving sibling keys."""
+    """Update or insert direct-child list `<key>:` inside `<section>:` while preserving sibling & nested keys."""
     sec_re = re.compile(rf"^{re.escape(section)}\s*:\s*(?:#.*)?$")
     top_re = re.compile(r"^[A-Za-z0-9_.-]+\s*:")
-    key_re = re.compile(rf"^(\s{{2,}}){re.escape(key)}\s*:")
 
     out = list(lines)
     sec_start = -1
@@ -228,25 +257,24 @@ def _update_yaml_section_list(lines: list[str], section: str, key: str, items: l
             sec_end = j
             break
 
+    child_indent = _detect_section_child_indent(out, sec_start, sec_end)
+    key_re = re.compile(rf"^{re.escape(child_indent)}{re.escape(key)}\s*:")
     for j in range(sec_start + 1, sec_end):
-        m = key_re.match(out[j])
-        if m:
-            indent = m.group(1)
-            # Find end of existing list items indented deeper than indent (or list dashes at indent)
+        if key_re.match(out[j]):
             k = j + 1
             while k < sec_end:
                 ln = out[k]
                 if not ln.strip():
                     break
-                if ln.startswith(indent + "  -") or ln.startswith(indent + "-"):
+                if ln.startswith(child_indent + "  -") or ln.startswith(child_indent + "-"):
                     k += 1
                 else:
                     break
-            replacement = [f"{indent}{key}:"] + [f"{indent}  - {it}" for it in items]
+            replacement = [f"{child_indent}{key}:"] + [f"{child_indent}  - {it}" for it in items]
             out[j:k] = replacement
             return out
 
-    insert_block = [f"  {key}:"] + [f"    - {it}" for it in items]
+    insert_block = [f"{child_indent}{key}:"] + [f"{child_indent}  - {it}" for it in items]
     out[sec_start + 1 : sec_start + 1] = insert_block
     return out
 
@@ -370,12 +398,43 @@ def ensure_adguard_tls_cert(cfg: dict[str, Any], paths: OmegaPaths) -> tuple[boo
     )
 
 
+def _render_caddy_unavailable_html(cfg: dict[str, Any]) -> str:
+    """Single-line HTML for Caddy handle_errors (zero double-quotes or braces for safe Caddyfile embedding)."""
+    lang = normalize_lang(cfg.get("language"))
+    if lang == "es":
+        title = "AdGuard Home no disponible"
+        body = (
+            "AdGuard Home no está respondiendo en este momento (binario no instalado o servicio detenido). "
+            "Este proxy HTTPS aislado por sí solo no activa el servicio DNS. "
+            "Comprueba el panel de Servicios en el Hub o ejecuta omega-ctl adguard-status."
+        )
+    else:
+        title = "AdGuard Home Unavailable"
+        body = (
+            "AdGuard Home is not currently responding (binary not installed or service stopped). "
+            "This isolated HTTPS proxy alone does not provide DNS. "
+            "Check the Services panel in the Hub or run omega-ctl adguard-status."
+        )
+    return (
+        f"<!DOCTYPE html><html lang='{lang}' style='color-scheme:dark'>"
+        f"<head><meta charset='UTF-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+        f"<title>{html.escape(title)}</title></head>"
+        "<body style='font-family:system-ui,sans-serif;background:#090d16;color:#f1f5f9;padding:32px;max-width:680px;margin:0 auto'>"
+        "<main style='background:#121826;border:1px solid #1e2638;border-radius:14px;padding:24px'>"
+        f"<h1>🛡️ {html.escape(title)}</h1>"
+        f"<p style='color:#cbd5e1;line-height:1.5'>{html.escape(body)}</p>"
+        "</main></body></html>"
+    )
+
+
 def render_adguard_caddy_block(cfg: dict[str, Any], paths: OmegaPaths) -> str:
     """Render an independent Caddy v2 HTTPS site block with full RFC 6265 & python_tls parity.
 
+    - Binds strictly to configured lan_ip.
     - Dedicated TLS cert (DNS:<admin_https_hostname> only).
     - Rejects wrong Host headers with 421 Misdirected Request.
-    - Strips X-Omega-Hub and strips ONLY __Host-omega_sess from Cookie (preserving AdGuard cookies).
+    - Strips X-Omega-Hub and strips ALL __Host-omega_sess cookies (preserving AdGuard cookies).
+    - Returns a friendly bilingual 503 status page via handle_errors when AdGuardHome is absent/stopped.
     """
     ag = adguard_config(cfg)
     if not ag["enabled"]:
@@ -385,36 +444,58 @@ def render_adguard_caddy_block(cfg: dict[str, Any], paths: OmegaPaths) -> str:
         raise ValueError("; ".join(errs))
 
     net = cfg.get("network") or {}
+    lan_ip = str(net.get("lan_ip") or "127.0.0.1").strip() or "127.0.0.1"
     tls_mode = (net.get("tls_mode") or "custom_cert").strip()
     cert_p = paths.certs_dir / "adguard.crt"
     key_p = paths.certs_dir / "adguard.key"
     ag_host = ag["admin_https_hostname"]
+    unavail_html = _render_caddy_unavailable_html(cfg)
 
     lines = [
         "",
         f"# ---- AdGuard Home Isolated Admin HTTPS Origin ({ag_host}) ----",
         "# Distinct hostname isolates AdGuard session cookies from Hub cookies (RFC 6265).",
         f"https://:{ag['admin_https_port']} {{",
+        f"\tbind {lan_ip}",
     ]
     if tls_mode == "caddy_local":
         lines.append("\ttls internal")
     else:
-        lines.append(f"\ttls {cert_p} {key_p}")
+        lines.append(f'\ttls "{cert_p}" "{key_p}"')
     lines.extend([
         "\theader {",
         "\t\tX-Content-Type-Options nosniff",
         "\t\tX-Frame-Options SAMEORIGIN",
         "\t\tReferrer-Policy no-referrer",
         "\t\tStrict-Transport-Security \"max-age=31536000\"",
+        f'\t\tContent-Security-Policy "{ADGUARD_CSP}"',
         "\t}",
         f"\t@adguard_host host {ag_host}",
         "\thandle @adguard_host {",
-        f"\t\trequest_header -{HUB_HEADER}",
-        f'\t\trequest_header Cookie "()(?:^{HUB_COOKIE_NAME}=[^;]*(?:;\\s*)?|;\\s*{HUB_COOKIE_NAME}=[^;]*)" "$1"',
-        f"\t\treverse_proxy 127.0.0.1:{ag['admin_loopback_port']}",
+        "\t\troute {",
+        f"\t\t\trequest_header -{HUB_HEADER}",
+        # Use non-empty "$1" with empty capture group () so Caddy v2.6.2+ always parses
+        # these directives as regexp `replace` (Caddy 2.6.2 treats an empty "" 3rd arg as `set`).
+        f'\t\t\trequest_header Cookie "()(?:^|;)\\s*{HUB_COOKIE_NAME}\\s*=[^;]*" "$1"',
+        f'\t\t\trequest_header Cookie "(?:^|;)\\s*{HUB_COOKIE_NAME}(?:\\s*;\\s*{HUB_COOKIE_NAME})*\\s*(;)" "$1"',
+        f'\t\t\trequest_header Cookie "()(?:^|;)\\s*{HUB_COOKIE_NAME}\\s*$" "$1"',
+        '\t\t\trequest_header Cookie "()^\\s*;\\s*" "$1"',
+        '\t\t\trequest_header Cookie "()\\s*;\\s*$" "$1"',
+        '\t\t\t@no_remaining_cookie not header_regexp Cookie \\S',
+        '\t\t\trequest_header @no_remaining_cookie -Cookie',
+        f"\t\t\treverse_proxy 127.0.0.1:{ag['admin_loopback_port']}",
+        "\t\t}",
         "\t}",
         "\thandle {",
         f'\t\trespond "Misdirected Request: AdGuard admin requires dedicated hostname {ag_host}." 421',
+        "\t}",
+        "\thandle_errors {",
+        "\t\t@upstream_down expression `{http.error.status_code} in [502, 503, 504]`",
+        "\t\thandle @upstream_down {",
+        '\t\t\theader Content-Type "text/html; charset=utf-8"',
+        "\t\t\theader X-Content-Type-Options nosniff",
+        f'\t\t\trespond "{unavail_html}" 503',
+        "\t\t}",
         "\t}",
         "}",
         "",
@@ -646,33 +727,32 @@ def _strip_hub_cookies(cookie_header: str) -> str:
     return "; ".join(kept)
 
 
-def _render_uninstalled_status_html(cfg: dict[str, Any], st: dict[str, Any]) -> str:
+def _render_uninstalled_status_html(cfg: dict[str, Any], _st: dict[str, Any] | None = None) -> str:
     lang = normalize_lang(cfg.get("language"))
-    title = "AdGuard Home (Origen HTTPS Aislado)" if lang == "es" else "AdGuard Home (Isolated HTTPS Origin)"
-    state_label = html.escape(st["overall_state"])
+    title = "AdGuard Home no disponible" if lang == "es" else "AdGuard Home Unavailable"
     msg = (
-        f"Estado actual: <code>{state_label}</code>. El binario AdGuardHome no está respondiendo en "
-        f"<code>{html.escape(st['admin_loopback_addr'])}</code> ni sirviendo DNS en el puerto "
-        f"<code>{st['dns_port']}</code>. Este proxy HTTPS aislado por sí solo NO activa DNS."
+        "AdGuard Home no está respondiendo en este momento (binario no instalado o servicio detenido). "
+        "Este proxy HTTPS aislado por sí solo no activa el servicio DNS. "
+        "Comprueba el panel de Servicios en el Hub o ejecuta <code>omega-ctl adguard-status</code>."
         if lang == "es"
-        else f"Current state: <code>{state_label}</code>. AdGuardHome backend is not answering on "
-        f"<code>{html.escape(st['admin_loopback_addr'])}</code> and DNS on port <code>{st['dns_port']}</code> "
-        "is NOT operational. This isolated HTTPS proxy alone does NOT provide DNS."
+        else "AdGuard Home is not currently responding (binary not installed or service stopped). "
+        "This isolated HTTPS proxy alone does not provide DNS. "
+        "Check the Services panel in the Hub or run <code>omega-ctl adguard-status</code>."
     )
     return f"""<!DOCTYPE html>
 <html lang="{lang}">
 <head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{title}</title>
-<style>body{{font-family:system-ui,sans-serif;background:#090d16;color:#f1f5f9;padding:32px;max-width:680px;margin:0 auto}}
+<title>{html.escape(title)}</title>
+<style>:root{{color-scheme:dark}}body{{font-family:system-ui,sans-serif;background:#090d16;color:#f1f5f9;padding:32px;max-width:680px;margin:0 auto}}
 .card{{background:#121826;border:1px solid #1e2638;border-radius:14px;padding:24px}}
 code{{background:#0d1420;padding:2px 6px;border-radius:6px;color:#60a5fa}}</style></head>
-<body><div class="card"><h1>🛡️ {title}</h1><p>{msg}</p>
-<p style="color:#94a3b8;font-size:.9rem">DNS port: <code>{st['dns_port']}</code> · DNS operational: <code>{st['dns_operational']}</code> · Binary installed: <code>{st['installed']}</code></p>
-<p style="color:#94a3b8;font-size:.85rem">{html.escape(st['non_root_dns_note'])}</p></div></body></html>"""
+<body><main class="card"><h1>🛡️ {html.escape(title)}</h1><p style="color:#cbd5e1;line-height:1.5">{msg}</p></main></body></html>"""
 
 
 class AdGuardIsolatedHTTPSHandler(OmegaRequestHandler):
     """Independent HTTPS reverse proxy enforcing hostname isolation and zero Hub cookie/header leakage."""
+
+    max_body_bytes = 1024 * 1024
 
     def _paths(self) -> OmegaPaths:
         return getattr(self.server, "omega_paths", resolve_paths())
@@ -694,6 +774,21 @@ class AdGuardIsolatedHTTPSHandler(OmegaRequestHandler):
             return False
         return True
 
+    def _send_unavailable_503(self, cfg: dict[str, Any], *, head_only: bool) -> None:
+        body = _render_uninstalled_status_html(cfg).encode("utf-8")
+        self.send_response(503)
+        self.send_header("Strict-Transport-Security", "max-age=31536000")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", ADGUARD_CSP)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if not head_only:
+            self.wfile.write(body)
+
     def _proxy(self, method: str) -> None:
         paths = self._paths()
         cfg = self._cfg()
@@ -701,56 +796,83 @@ class AdGuardIsolatedHTTPSHandler(OmegaRequestHandler):
         if not self._check_host_isolation(ag["admin_https_hostname"]):
             return
 
-        if urlsplit(self.path).path == "/omega-adguard-status":
-            self.send_json(200, adguard_status(cfg, paths, probe_dns=True))
+        if not is_port_in_use(ag["admin_loopback_port"], "127.0.0.1"):
+            self._send_unavailable_503(cfg, head_only=(method == "HEAD"))
             return
 
-        if not is_port_in_use(ag["admin_loopback_port"], "127.0.0.1"):
-            st = adguard_status(cfg, paths, probe_dns=False)
-            self.send_html(503, _render_uninstalled_status_html(cfg, st))
+        te = (self.headers.get("Transfer-Encoding") or "").strip().lower()
+        if te:
+            if "chunked" in te:
+                self.send_json(411, {"error": "Length Required: Transfer-Encoding chunked is not supported."})
+            else:
+                self.send_json(501, {"error": "Transfer-Encoding is not supported."})
             return
 
         body = b""
-        raw_len = self.headers.get("Content-Length", "0").strip()
-        if raw_len.isdigit() and int(raw_len) > 0:
-            body = self.rfile.read(min(int(raw_len), 1024 * 1024))
+        raw_len_hdr = self.headers.get("Content-Length")
+        if raw_len_hdr is not None:
+            raw_len = raw_len_hdr.strip()
+            if not raw_len.isdigit():
+                self.send_json(400, {"error": "Invalid Content-Length."})
+                return
+            length = int(raw_len)
+            if length > self.max_body_bytes:
+                self.send_json(413, {"error": "Payload Too Large."})
+                return
+            if length > 0:
+                body = self.rfile.read(length)
 
         fwd_headers: dict[str, str] = {}
+        cookie_parts: list[str] = []
         for k, v in self.headers.items():
             kl = k.lower()
-            if kl in HOP_BY_HOP or kl == HUB_HEADER.lower():
+            if kl in HOP_BY_HOP or kl == HUB_HEADER.lower() or kl == "content-length":
                 continue
             if kl == "cookie":
                 cleaned = _strip_hub_cookies(v)
                 if cleaned:
-                    fwd_headers[k] = cleaned
+                    cookie_parts.append(cleaned)
                 continue
             fwd_headers[k] = v
+        if cookie_parts:
+            fwd_headers["Cookie"] = "; ".join(cookie_parts)
         fwd_headers["X-Forwarded-Proto"] = "https"
 
         conn = http.client.HTTPConnection("127.0.0.1", ag["admin_loopback_port"], timeout=10)
         try:
-            conn.request(method, self.path, body=body if body else None, headers=fwd_headers)
+            req_body = body if (body or method in ("POST", "PUT", "PATCH")) else None
+            conn.request(method, self.path, body=req_body, headers=fwd_headers)
             resp = conn.getresponse()
             resp_body = resp.read()
             self.send_response(resp.status)
             self.send_header("Strict-Transport-Security", "max-age=31536000")
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "SAMEORIGIN")
+            self.send_header("Referrer-Policy", "no-referrer")
+            has_csp = False
             for k, v in resp.getheaders():
-                if k.lower() in HOP_BY_HOP or k.lower() == "content-length":
+                kl = k.lower()
+                if kl in HOP_BY_HOP or kl in _OVERRIDDEN_RESP_HDRS:
                     continue
+                if kl == "content-security-policy":
+                    has_csp = True
                 self.send_header(k, v)
+            if not has_csp:
+                self.send_header("Content-Security-Policy", ADGUARD_CSP)
             self.send_header("Content-Length", str(len(resp_body)))
             self.end_headers()
             if method != "HEAD":
                 self.wfile.write(resp_body)
         except OSError:
-            self.send_json(502, {"error": "AdGuard loopback backend unreachable."})
+            self._send_unavailable_503(cfg, head_only=(method == "HEAD"))
         finally:
             conn.close()
 
     def do_GET(self) -> None:
         self._proxy("GET")
+
+    def do_HEAD(self) -> None:
+        self._proxy("HEAD")
 
     def do_POST(self) -> None:
         self._proxy("POST")
@@ -758,8 +880,14 @@ class AdGuardIsolatedHTTPSHandler(OmegaRequestHandler):
     def do_PUT(self) -> None:
         self._proxy("PUT")
 
+    def do_PATCH(self) -> None:
+        self._proxy("PATCH")
+
     def do_DELETE(self) -> None:
         self._proxy("DELETE")
+
+    def do_OPTIONS(self) -> None:
+        self._proxy("OPTIONS")
 
 
 def main(argv: list[str] | None = None) -> int:

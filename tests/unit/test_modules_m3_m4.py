@@ -159,10 +159,25 @@ class TestM3M4Modules(unittest.TestCase):
             self.assertTrue(p2["changed"])
             self.assertEqual(p2["previous"], "1.1.1.1")
 
-            # Daily report
-            dr = daily_report.run_once(cfg=cfg, paths=p)
+            # Daily report: disabled by default, respects schedule & once-per-day dedup, supports --force
+            from datetime import datetime
+            dr_off = daily_report.run_once(cfg=cfg, paths=p)
+            self.assertFalse(dr_off["sent"])
+            self.assertEqual(dr_off["reason"], "disabled")
+
+            cfg["modules"]["daily_report"]["enabled"] = True
+            cfg["modules"]["daily_report"]["schedule"] = "30 12 * * *"
+            dr_early = daily_report.run_once(cfg=cfg, paths=p, now=datetime(2026, 12, 25, 11, 0))
+            self.assertFalse(dr_early["sent"])
+            self.assertEqual(dr_early["reason"], "before_schedule")
+
+            dr = daily_report.run_once(cfg=cfg, paths=p, now=datetime(2026, 12, 25, 12, 30))
             self.assertTrue(dr["sent"])
             self.assertIn("Omega Server", dr["report"])
+
+            dr_dup = daily_report.run_once(cfg=cfg, paths=p, now=datetime(2026, 12, 25, 12, 45))
+            self.assertFalse(dr_dup["sent"])
+            self.assertEqual(dr_dup["reason"], "already_sent_today")
 
     def test_telegram_bot_fail_closed_allowlist_and_commands(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
