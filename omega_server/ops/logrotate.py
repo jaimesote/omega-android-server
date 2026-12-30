@@ -8,6 +8,25 @@ import tempfile
 from omega_server.core.config import OmegaPaths, load_config, resolve_paths
 
 
+def _tail_start(snapshot, size: int, limit: int, lines: int) -> int:
+    """Scan backward in bounded blocks; even one giant line cannot exceed the byte cap."""
+    if lines <= 0 or limit <= 0:
+        return size
+    floor = max(0, size - limit)
+    pos = size
+    while pos > floor:
+        n = min(65536, pos - floor)
+        pos -= n
+        snapshot.seek(pos)
+        block = snapshot.read(n)
+        end = n - 1 if pos + n == size and block.endswith(b"\n") else n
+        while (end := block.rfind(b"\n", 0, end)) >= 0:
+            lines -= 1
+            if not lines:
+                return pos + end + 1
+    return floor
+
+
 def rotate_logs(paths: OmegaPaths | None = None, *, max_bytes: int | None = None, keep_lines: int | None = None) -> list[str]:
     """Truncate oversized *.log files in place (same inode) after saving a .1 snapshot."""
     p = paths or resolve_paths()
@@ -36,24 +55,47 @@ def rotate_logs(paths: OmegaPaths | None = None, *, max_bytes: int | None = None
 
         tmp_bak: str | None = None
         try:
-            lines = log_file.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
-            kept = "".join(lines[-tail_n:]) if tail_n > 0 else ""
+            with log_file.open("r+b") as live:
+                before = os.fstat(live.fileno())
+                if not os.path.samestat(before, st) or before.st_nlink != 1:
+                    continue
+                fd, tmp_bak = tempfile.mkstemp(prefix=f".{log_file.name}.bak.", dir=p.logs_dir)
+                with os.fdopen(fd, "w+b") as snapshot:
+                    remaining = before.st_size
+                    while remaining:
+                        block = live.read(min(65536, remaining))
+                        if not block:
+                            raise OSError("Source shortened during rotation")
+                        snapshot.write(block)
+                        remaining -= len(block)
+                    snapshot.flush()
+                    os.fsync(snapshot.fileno())
+                    start = _tail_start(snapshot, before.st_size, limit, tail_n)
+                    snapshot.seek(start)
 
-            fd, tmp_bak = tempfile.mkstemp(prefix=f".{log_file.name}.bak.", dir=str(p.logs_dir))
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write("".join(lines))
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp_bak, backup)
-            tmp_bak = None
+                    def source_unchanged():
+                        after = os.fstat(live.fileno())
+                        return (os.path.samestat(log_file.stat(), before) and after.st_nlink == 1
+                                and after.st_size == before.st_size and after.st_mtime_ns == before.st_mtime_ns)
 
-            # Truncate in place so daemons holding open FDs keep writing to the same inode
-            with open(log_file, "w", encoding="utf-8") as handle:
-                handle.write(kept)
-                handle.flush()
+                    if not source_unchanged():
+                        continue
+                    os.replace(tmp_bak, backup)
+                    tmp_bak = None
+                    if not source_unchanged():
+                        continue
+                    # Preserve the open inode; .1 is durable before rewriting any bytes.
+                    live.seek(0)
+                    while block := snapshot.read(65536):
+                        live.write(block)
+                    live.truncate()
+                    live.flush()
+                    os.fsync(live.fileno())
             rotated.append(log_file.name)
         except OSError:
-            if tmp_bak and os.path.exists(tmp_bak):
+            pass
+        finally:
+            if tmp_bak is not None:
                 try:
                     os.unlink(tmp_bak)
                 except OSError:

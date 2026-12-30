@@ -37,7 +37,9 @@ from omega_server.core.config import (  # noqa: E402
 from omega_server.core.network import find_free_port, is_private_lan_ip  # noqa: E402
 from omega_server.core.registry import MODULES, MODULES_BY_ID, PROFILES, profile_module_ids  # noqa: E402
 from omega_server.core.tls import ensure_tls_certificate  # noqa: E402
-from omega_server.modules.adguard import find_adguard_binary, validate_adguard_config  # noqa: E402
+from omega_server.modules.adguard import (  # noqa: E402
+    adguard_yaml_backup_path, adguard_yaml_path, find_adguard_binary, validate_adguard_config,
+)
 from omega_server.modules.hub import write_hub_artifacts  # noqa: E402
 from omega_server.modules.services import find_all_instance_processes, start_service, stop_all_instance_services  # noqa: E402
 from omega_server.modules.telegram_bot import telegram_config_status  # noqa: E402
@@ -234,7 +236,16 @@ def _critical_rollback_targets(paths: OmegaPaths, cfg: dict[str, Any]) -> list[P
         paths.caddyfile,
         paths.hub_www_dir / "index.html",
         paths.state_dir / "uninstalled.flag",
-        paths.data_dir / "adguard" / "AdGuardHome.yaml",
+        adguard_yaml_path(paths),
+        adguard_yaml_backup_path(paths),
+        paths.certs_dir / "adguard.crt",
+        paths.certs_dir / "adguard.key",
+        paths.certs_dir / "adguard.crt.bak",
+        paths.certs_dir / "adguard.key.bak",
+        paths.certs_dir / "omega-server.crt",
+        paths.certs_dir / "omega-server.key",
+        paths.certs_dir / "omega-server.crt.bak",
+        paths.certs_dir / "omega-server.key.bak",
     ]
     net_cfg = cfg.get("network") or {}
     for tls_key in ("tls_cert", "tls_key"):
@@ -485,6 +496,16 @@ def run_install(args: argparse.Namespace) -> dict[str, Any]:
 
     # Validate and snapshot ALL existing critical files for rollback BEFORE stopping or writing anything
     rollback_targets_list = _critical_rollback_targets(paths, existing_cfg)
+    do_autostart = args.setup_autostart if not interactive else _prompt_yes_no(_s(lang, "install_boot"), True)
+    if do_autostart:
+        home = Path.home()
+        if (home / ".termux").is_symlink():
+            raise RuntimeError("Refusing to install autostart under a symlinked .termux")
+        rollback_targets_list.extend([
+            home / ".termux/boot/omega-server-boot.sh",
+            home / ".shortcuts/omega-server-mode.sh",
+            home / ".shortcuts/omega-normal-mode.sh",
+        ])
     target_issues = _validate_critical_targets(rollback_targets_list)
     if target_issues:
         raise RuntimeError(
@@ -731,7 +752,6 @@ def run_install(args: argparse.Namespace) -> dict[str, Any]:
         caddy_p, idx_p = write_hub_artifacts(cfg, paths)
 
         autostart_files: dict[str, str] = {}
-        do_autostart = args.setup_autostart if not interactive else _prompt_yes_no(_s(lang, "install_boot"), True)
         if do_autostart:
             autostart_files = install_autostart_scripts(paths)
 
@@ -769,16 +789,17 @@ def run_install(args: argparse.Namespace) -> dict[str, Any]:
                     failed_starts.append(mid)
             if is_reinstall and failed_starts:
                 raise RuntimeError(f"Reinstall failed to start services: {', '.join(failed_starts)}")
+        doctor = run_doctor(paths, config_only=not do_start)
+        install_ok = bool(doctor["config_ok"])
+        start_ok = (len(failed_starts) == 0 and bool(doctor["operational_ok"])) if do_start else True
+        overall_ok = install_ok and start_ok
+        if is_reinstall and (not overall_ok or not doctor["ok"]):
+            raise RuntimeError("Final doctor failed")
     except Exception as exc:
         if is_reinstall:
             rb = _rollback_reinstall(files_modified=True)
             raise RuntimeError(_format_rollback_error(f"Reinstall failed: {exc}.", rb)) from exc
         raise
-
-    doctor = run_doctor(paths, config_only=not do_start)
-    install_ok = bool(doctor["config_ok"])
-    start_ok = (len(failed_starts) == 0 and bool(doctor["operational_ok"])) if do_start else True
-    overall_ok = install_ok and start_ok
 
     result = {
         "ok": overall_ok,

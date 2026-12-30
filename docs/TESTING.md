@@ -8,7 +8,7 @@ Omega Server separates **automated Linux verification**, **emulated Android 14 T
 
 ### Tier A — Automated Linux Verification Suite (`x86_64`, Linux, Non-Root)
 
-Defined in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) for every push and pull request across Python `3.11`, `3.12`, `3.13`, and `3.14`. Local execution status is tracked separately from remote GitHub Actions execution (which runs once pushed):
+Defined in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) for pushes to `main` and pull requests targeting `main` across Python `3.11`, `3.12`, `3.13`, and `3.14`. Local execution status is tracked separately from remote GitHub Actions execution (which runs once pushed):
 
 | Layer | Scope | Target CI Matrix | Local Linux Status | Remote GitHub Actions |
 | :--- | :--- | :--- | :---: | :---: |
@@ -62,6 +62,20 @@ Emulated `x86_64` Android passes do **not** replace physical ARM64 smartphone so
 ## 2. Running the Test Suite Locally
 
 ### On Linux
+
+The tables above describe historical validation, not a 1.0.1 release gate. Even
+`tests/unit` includes real installation in temporary homes, subprocesses and local
+sockets. Use an isolated Linux environment with loopback, `/proc`, Bash, OpenSSL
+and Python 3.11+. Install Caddy v2 for full parity; count skips separately.
+
+For a no-network, no-subprocess smoke test (temporary files only):
+
+```bash
+python3 -B -m unittest tests.unit.test_instance_identity \
+  tests.unit.test_v101.Maintenance.test_help_localized_and_authorized \
+  tests.unit.test_v101.Maintenance.test_rotation_binary_snapshot_and_bounded_tail \
+  tests.unit.test_v101.Maintenance.test_restore_dry_run_validates_contents_and_unique_targets
+```
 
 ```bash
 python3 -m compileall -q omega_server installer tests

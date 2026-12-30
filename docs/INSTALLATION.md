@@ -77,7 +77,7 @@ Start `crond` (inside Termux, add `crond` to your boot workflow or launch it onc
 PATH=/data/data/com.termux/files/usr/bin:/usr/local/bin:/usr/bin:/bin
 
 # Every 5 minutes: single-instance health check, crash recovery & dedup
-*/5 * * * * python3 "$HOME/omega-server/bin/omega-ctl" supervise >/dev/null 2>&1
+*/5 * * * * python3 "$HOME/omega-server/bin/omega-ctl" supervise >>"$HOME/.local/state/omega-server/logs/supervisor.log" 2>&1
 
 # Every 15 minutes: run configured watchers (connectivity, cpu, energy, network, public_ip, daily_report)
 # Note: daily_report respects modules.daily_report.enabled + schedule (sends at most once per day).
@@ -133,6 +133,9 @@ A ready-to-use user unit is provided in [`contrib/systemd/omega-server.service`]
 # 2. Install and enable the user-level systemd service
 mkdir -p ~/.config/systemd/user
 cp contrib/systemd/omega-server.service ~/.config/systemd/user/
+# BEFORE enabling, edit the copy for non-default paths. Replace %h/omega-server
+# in WorkingDirectory, OMEGA_REPO_DIR and all three Exec* lines. Set
+# OMEGA_CONFIG_DIR, OMEGA_DATA_DIR and OMEGA_STATE_DIR to the install paths.
 systemctl --user daemon-reload
 systemctl --user enable --now omega-server.service
 
@@ -145,7 +148,8 @@ loginctl enable-linger "$USER"
 ## 7. Updating, Restoring & Uninstalling Safely
 
 ```bash
-# Safe update WITH git pull (--pull runs `git pull --ff-only` after backing up config)
+# From 1.0.1 onward, --pull requires this Git checkout/worktree; after a
+# fast-forward the updated CLI regenerates files and runs doctor in a fresh process.
 ./bin/omega-ctl update --pull --restart
 
 # Regenerate artifacts & restart WITHOUT pulling from Git (e.g. local checkout or offline)
@@ -153,7 +157,7 @@ loginctl enable-linger "$USER"
 
 # Create a secret-free local backup (mode 0600) or dry-run restore
 ./bin/omega-ctl backup
-./bin/omega-ctl restore ~/.local/share/omega-server/backups/<archive>.tar.gz --dry-run
+./bin/omega-ctl restore "$HOME/.local/share/omega-server/backups/NAME.tar.gz" --dry-run
 
 # Before uninstalling: remove any manual crontab entries (`crontab -e`) and stop systemd if used
 # (uninstall.sh also disables/removes ~/.config/systemd/user/omega-server.service if present)
@@ -166,3 +170,19 @@ systemctl --user disable --now omega-server.service 2>/dev/null || true
 # Complete removal including config, data, and state directories
 ./uninstall.sh --purge-data
 ```
+
+### Maintenance boundaries (1.0.1)
+
+- Run restore with services and periodic jobs stopped. `--dry-run` reads regular files,
+  checks destinations, duplicates, JSON syntax and the main config schema. It does not
+  test credentials, external YAML, disk capacity or service startup. Limits: 1,024 entries,
+  20 MiB per file, 64 MiB total. Live restore saves overwritten files (possibly including
+  secrets) in a private local archive and rolls back on write errors. Keep that archive
+  private. This is not a crash-proof transaction or a complete system backup.
+- `supervise` exits nonzero on reported errors. Adjust the cron log path for custom
+  state directories. Rotation keeps a binary `.1` snapshot, preserves the active inode
+  and caps the retained tail by both lines and bytes (a long line can be split).
+  Rotation defers if it detects a concurrent append; writes racing the final in-place
+  rewrite can still be lost. Pause writers for lossless archival.
+- Purge accepts only canonical Omega directories under the matching XDG roots.
+  Review custom directories manually; never point them at shared data.

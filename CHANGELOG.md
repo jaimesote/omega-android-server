@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [1.0.1] — 2026-12-30
+
+- Supervisor: verify stops, duplicates, process identity and startup before reporting
+  success. CPU notifications describe stops, not restarts. Errors reach cron and CLI.
+- Reinstall: include Boot, both Widget shortcuts and final diagnostics in rollback.
+- Restore: validate contents before changes; save overwritten destinations and undo
+  completed writes if a later one fails. Rotate logs in bounded binary blocks.
+- Update: require the actual Git checkout/worktree for `--pull`, then run the new CLI.
+- Preserve the instance ownership and canonical purge safeguards. Telegram `/help`,
+  `/start` and `/ayuda` now explain host IDs and Wake-on-LAN in English and Spanish.
+- See [maintenance limits](docs/INSTALLATION.md#maintenance-boundaries-101) before upgrading.
+
 ## [1.0.0] — 2026-12-25
 
 Initial public open-source release of **Omega Server** — a clean-room, modular control plane built with zero third-party Python packages and zero external frontend dependencies for Android/Termux and Linux home servers.

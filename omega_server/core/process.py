@@ -117,14 +117,20 @@ def named_lock(name: str, paths: OmegaPaths | None = None, *, blocking: bool = T
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
-def _env_matches_config_dir(pid: int, config_dir: Path | None, proc_root: Path = Path("/proc")) -> bool:
+def _env_matches_config_dir(pid: int, config_dir: Path | None, proc_root: Path = Path("/proc"),
+                            *, unknown: list[int] | None = None) -> bool:
     """When config_dir is given, ensure we only match processes belonging to THIS isolated instance."""
     if config_dir is None:
         return True
     try:
         raw_env = (proc_root / str(pid) / "environ").read_bytes()
     except OSError:
-        return True
+        # Never signal a process whose instance ownership is unknown.
+        if unknown is not None:
+            unknown.append(pid)
+        return False
+    if not raw_env and unknown is not None:
+        unknown.append(pid)
     target = f"OMEGA_CONFIG_DIR={config_dir}".encode("utf-8")
     return target in raw_env.split(b"\x00")
 
@@ -136,6 +142,7 @@ def find_module_pids(
     uid: int | None = None,
     config_dir: Path | None = None,
     include_self: bool = False,
+    unknown: list[int] | None = None,
 ) -> list[tuple[int, int]]:
     """Return sorted [(pid, starttime)] for live Python processes running `-m <entrypoint>`."""
     my_uid = os.getuid() if (uid is None and hasattr(os, "getuid")) else uid
@@ -175,7 +182,7 @@ def find_module_pids(
             continue
         for idx in range(1, len(argv) - 1):
             if argv[idx] == "-m" and argv[idx + 1] == entrypoint:
-                if _env_matches_config_dir(pid, config_dir, proc_root):
+                if _env_matches_config_dir(pid, config_dir, proc_root, unknown=unknown):
                     found.append((starttime, pid))
                 break
     return [(pid, st) for st, pid in sorted(found)]
@@ -220,7 +227,7 @@ def find_binary_pids(
         argv = [a.decode("utf-8", "surrogateescape") for a in raw_cmd.split(b"\x00") if a]
         if not argv or os.path.basename(argv[0]) != binary_name:
             continue
-        if match_arg and not any(match_arg in arg for arg in argv[1:]):
+        if match_arg and match_arg not in argv[1:]:
             continue
         found.append((starttime, pid))
     return [(pid, st) for st, pid in sorted(found)]
@@ -238,44 +245,59 @@ def read_process_rss_mb(pid: int, proc_root: Path = Path("/proc")) -> float | No
     return None
 
 
-def _pid_is_alive_non_zombie(pid: int, proc_root: Path = Path("/proc")) -> bool:
-    """Return True only if pid exists and is NOT a terminated zombie ('Z')."""
+def _process_state(pid: int, expected: dict[int, int] | None) -> str:
+    """Distinguish a gone process from an identity we cannot safely signal."""
     try:
-        raw = (proc_root / str(pid) / "stat").read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return False
-    rp = raw.rfind(")")
-    if rp < 0:
-        return True
-    fields = raw[rp + 2 :].split()
-    return bool(fields) and fields[0] != "Z"
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        fields = raw[raw.rindex(")") + 2:].split()
+        if expected is not None and int(fields[19]) != expected[pid]:
+            return "uncertain"
+        return "gone" if fields[0] in ("Z", "X") else "live"
+    except (FileNotFoundError, ProcessLookupError):
+        return "gone"
+    except (OSError, KeyError, ValueError, IndexError):
+        return "uncertain"
 
 
-def terminate_pids(pids: list[int], *, grace_seconds: float = 3.0) -> bool:
-    live = list(dict.fromkeys(int(p) for p in pids))
-    if not live:
-        return True
-    for pid in live:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except OSError:
-            pass
+def terminate_pids(pids: list[int], *, grace_seconds: float = 3.0,
+                   expected: dict[int, int] | None = None) -> bool:
+    pending = list(dict.fromkeys(int(p) for p in pids))
+    uncertain = False
+
+    def observe(sig: signal.Signals | None = None) -> list[int]:
+        nonlocal uncertain
+        remaining = []
+        for pid in pending:
+            state = _process_state(pid, expected)
+            if state == "uncertain":
+                uncertain = True
+            if state != "live":
+                continue
+            if sig is not None:
+                try:
+                    os.kill(pid, sig)
+                except ProcessLookupError:
+                    continue
+                except OSError:
+                    pass  # Keep observing; a live PID cannot be reported stopped.
+            remaining.append(pid)
+        return remaining
+
+    pending = observe(signal.SIGTERM)
 
     deadline = time.monotonic() + max(0.2, grace_seconds)
-    while time.monotonic() < deadline:
-        remaining = [pid for pid in live if _pid_is_alive_non_zombie(pid)]
-        if not remaining:
-            return True
+    while pending and time.monotonic() < deadline:
+        pending = observe()
+        if not pending:
+            break
         time.sleep(0.1)
 
-    for pid in live:
-        if _pid_is_alive_non_zombie(pid):
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except OSError:
-                pass
-    time.sleep(0.2)
-    return not any(_pid_is_alive_non_zombie(pid) for pid in live)
+    if pending:
+        pending = observe(signal.SIGKILL)
+    if pending:
+        time.sleep(0.2)
+        pending = observe()
+    return not pending and not uncertain
 
 
 def spawn_module(

@@ -568,6 +568,9 @@ class TestM8EndToEndEnginesAndLifecycle(unittest.TestCase):
                 "OMEGA_CONFIG_DIR": str(cfg_dir),
                 "OMEGA_DATA_DIR": str(home / ".local" / "share" / "omega-server"),
                 "OMEGA_STATE_DIR": str(home / ".local" / "state" / "omega-server"),
+                "XDG_CONFIG_HOME": str(home / ".config"),
+                "XDG_DATA_HOME": str(home / ".local" / "share"),
+                "XDG_STATE_HOME": str(home / ".local" / "state"),
             }
             res = subprocess.run(["bash", str(fake_repo / "uninstall.sh"), "--non-interactive", "--purge-data"], env=env, capture_output=True, text=True, timeout=10)
             self.assertNotEqual(res.returncode, 0)

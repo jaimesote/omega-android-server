@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import tarfile
 import tempfile
@@ -9,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from omega_server.core.config import OmegaPaths, resolve_paths
+from omega_server.core.config import OmegaPaths, resolve_paths, validate_config
 
 SECRET_FILENAMES = {
     "hub.key",
@@ -63,6 +64,7 @@ def create_backup(
     *,
     paths: OmegaPaths | None = None,
     include_secrets: bool = False,
+    _targets: dict[str, Path] | None = None,
 ) -> Path:
     p = paths or resolve_paths()
     out_dir = Path(dest_dir) if dest_dir is not None else (p.data_dir / "backups")
@@ -88,7 +90,7 @@ def create_backup(
         archive = out_dir / f"omega-server-backup-{stamp}-{suffix}.tar.gz"
         suffix += 1
 
-    fd = os.open(str(archive), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+    fd = os.open(str(archive), os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600)
     raw_fh = None
     try:
         if os.name == "posix":
@@ -99,7 +101,15 @@ def create_backup(
         raw_fh = os.fdopen(fd, "wb")
         with raw_fh:
             with tarfile.open(fileobj=raw_fh, mode="w:gz") as tar:
-                if p.config_dir.is_dir():
+                if _targets is not None:
+                    # Snapshot exactly the files this restore can overwrite, including custom data.
+                    for name, path in _targets.items():
+                        with path.open("rb") as source:
+                            info = tar.gettarinfo(fileobj=source, arcname=name)
+                            if not info.isfile():
+                                raise ValueError(f"Not a regular file: {path}")
+                            tar.addfile(info, source)
+                elif p.config_dir.is_dir():
                     for item in sorted(p.config_dir.iterdir()):
                         if item.is_symlink() or not item.is_file():
                             continue
@@ -107,7 +117,7 @@ def create_backup(
                             continue
                         tar.add(item, arcname=f"config/{item.name}", recursive=False)
                 speedtest_hist = p.data_dir / "speedtest_history.json"
-                if not speedtest_hist.is_symlink() and speedtest_hist.is_file():
+                if _targets is None and not speedtest_hist.is_symlink() and speedtest_hist.is_file():
                     tar.add(speedtest_hist, arcname="data/speedtest_history.json", recursive=False)
     except BaseException:
         if raw_fh is None:
@@ -148,12 +158,16 @@ def restore_backup(
     if not archive.is_file():
         raise ValueError(f"Backup path is not a regular file: {archive}")
 
-    plan: list[tuple[tarfile.TarInfo, str, Path, int]] = []
+    plan: list[tuple[bytes, str, Path, int]] = []
+    seen: set[Path] = set()
+    originals: dict[str, Path] = {}
+    total = 0
     skipped: list[str] = []
 
     with tarfile.open(archive, mode="r:*") as tar:
-        members = tar.getmembers()
-        for member in members:
+        for index, member in enumerate(tar):
+            if index >= 1024:
+                raise ValueError("Too many archive members")
             name = member.name
             if member.issym() or member.islnk() or member.isdev() or member.ischr() or member.isblk() or member.isfifo():
                 raise ValueError(f"Rejected unsafe archive member (link/device): {name!r}")
@@ -181,12 +195,37 @@ def restore_backup(
 
             root_dir = p.config_dir if bucket == "config" else p.data_dir
             dest = root_dir / basename
+            if dest in (p.hub_www_dir, p.certs_dir, p.data_dir / "backups"):
+                raise ValueError(f"Refusing to overwrite runtime directory: {dest}")
             if dest.is_symlink():
                 raise ValueError(f"Refusing to overwrite symlink destination: {dest}")
-            if dest.is_dir():
-                raise ValueError(f"Refusing to overwrite directory destination: {dest}")
+            if root_dir.is_symlink() or (dest.exists() and not dest.is_file()):
+                raise ValueError(f"Unsafe restore destination: {dest}")
+            key = dest.resolve()
+            if key in seen or key == archive.resolve():
+                raise ValueError(f"Duplicate or conflicting destination: {name}")
+            seen.add(key)
+            if dest.exists():
+                originals[name] = dest
+            total += member.size
+            if total > 64 * 1024 * 1024:
+                raise ValueError("Restore exceeds 64 MiB total")
+            source = tar.extractfile(member)
+            if source is None:
+                raise ValueError(f"Cannot read {name}")
+            with source:
+                data = source.read(member.size + 1)
+            if len(data) != member.size:
+                raise ValueError(f"Incomplete archive member: {name}")
+            if basename.endswith(".json"):
+                try:
+                    value = json.loads(data.decode("utf-8"))
+                    if name == "config/config.json" and validate_config(value):
+                        raise ValueError("Invalid Omega configuration")
+                except (ValueError, AttributeError, TypeError, RecursionError) as exc:
+                    raise ValueError(f"Invalid JSON or configuration: {name}") from exc
             mode = 0o600 if bucket == "config" else 0o644
-            plan.append((member, f"{bucket}/{basename}", dest, mode))
+            plan.append((data, f"{bucket}/{basename}", dest, mode))
 
         if dry_run:
             return {
@@ -199,20 +238,32 @@ def restore_backup(
             }
 
         p.ensure_dirs()
-        safety_backup = create_backup(paths=p, include_secrets=True)
-
+        safety_backup = create_backup(paths=p, include_secrets=True, _targets=originals)
         restored: list[str] = []
-        for member, arcname, dest, mode in plan:
-            extracted = tar.extractfile(member)
-            if extracted is None:
-                skipped.append(arcname)
-                continue
-            with extracted:
-                data = extracted.read(MAX_RESTORE_MEMBER_BYTES + 1)
-            if len(data) > MAX_RESTORE_MEMBER_BYTES:
-                raise ValueError(f"Archive member exceeded size limit during extraction: {arcname!r}")
-            _atomic_write_bytes(dest, data, mode)
-            restored.append(arcname)
+        written: list[tuple[str, Path]] = []
+        with tarfile.open(safety_backup, "r:gz") as safety:
+            if set(safety.getnames()) != set(originals):
+                raise OSError("Incomplete safety backup")
+            try:
+                for data, name, dest, mode in plan:
+                    _atomic_write_bytes(dest, data, mode)
+                    written.append((name, dest))
+                    restored.append(name)
+            except BaseException as exc:
+                failed = []
+                for name, dest in reversed(written):
+                    try:
+                        if name not in originals:
+                            dest.unlink(missing_ok=True)
+                        else:
+                            info = safety.getmember(name)
+                            with safety.extractfile(info) as saved:
+                                _atomic_write_bytes(dest, saved.read(), info.mode & 0o777)
+                    except Exception:
+                        failed.append(name)
+                if failed:
+                    raise OSError(f"Rollback failed for {failed}; recover from {safety_backup}") from exc
+                raise
 
     return {
         "ok": True,

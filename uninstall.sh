@@ -51,22 +51,32 @@ validate_purge_dir() {
     echo "[omega-uninstall] ERROR: Refusing to purge top-level system directory ${label}='${raw}'." >&2
     return 1
   fi
-  if [[ "${norm}" == */omega-server || "${norm}" == */omega-server/* || "${norm}" == /tmp/omega-*/* ]]; then
+  # Generic files (logs/, .env, config.json) do not establish ownership.
+  local expected canonical
+  case "$label" in
+    CONFIG_DIR) expected="$DEFAULT_CONFIG_DIR" ;;
+    DATA_DIR) expected="$DEFAULT_DATA_DIR" ;;
+    STATE_DIR) expected="$DEFAULT_STATE_DIR" ;;
+    *) return 1 ;;
+  esac
+  if [[ "$norm" == "$expected" ]] && canonical=$(realpath -m -- "$norm") && [[ "$canonical" == "$norm" && ! -L "$norm" ]]; then
     return 0
   fi
-  if [[ -d "${norm}" ]] && (
-    [[ -f "${norm}/config.json" || -f "${norm}/hub.key" || -f "${norm}/auth.json" || -f "${norm}/.env" || -f "${norm}/Caddyfile" \
-       || -d "${norm}/hub_www" || -d "${norm}/certs" || -d "${norm}/logs" || -d "${norm}/run" || -d "${norm}/stops" ]]
-  ); then
-    return 0
-  fi
-  echo "[omega-uninstall] ERROR: Refusing to purge ${label}='${raw}' (not an omega-server directory and no Omega markers found)." >&2
+  echo "[omega-uninstall] ERROR: Refusing to purge custom or non-canonical ${label}. Review and remove it manually." >&2
   return 1
 }
 
-CONFIG_DIR="${OMEGA_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/omega-server}"
-DATA_DIR="${OMEGA_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/omega-server}"
-STATE_DIR="${OMEGA_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/omega-server}"
+xdg_omega_dir() {
+  local base="$1"
+  while [[ "$base" == */ ]]; do base="${base%/}"; done
+  printf '%s/omega-server' "$base"
+}
+DEFAULT_CONFIG_DIR=$(xdg_omega_dir "${XDG_CONFIG_HOME:-${HOME%/}/.config}")
+DEFAULT_DATA_DIR=$(xdg_omega_dir "${XDG_DATA_HOME:-${HOME%/}/.local/share}")
+DEFAULT_STATE_DIR=$(xdg_omega_dir "${XDG_STATE_HOME:-${HOME%/}/.local/state}")
+CONFIG_DIR="${OMEGA_CONFIG_DIR:-$DEFAULT_CONFIG_DIR}"
+DATA_DIR="${OMEGA_DATA_DIR:-$DEFAULT_DATA_DIR}"
+STATE_DIR="${OMEGA_STATE_DIR:-$DEFAULT_STATE_DIR}"
 
 if [[ "${PURGE_DATA}" -eq 1 ]]; then
   validate_purge_dir "CONFIG_DIR" "${CONFIG_DIR}" || exit 1

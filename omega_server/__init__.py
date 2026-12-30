@@ -2,5 +2,5 @@
 
 __app_name__ = "Omega Server"
 __repo_name__ = "omega-android-server"
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 __license__ = "MIT"

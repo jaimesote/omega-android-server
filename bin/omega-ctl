@@ -374,24 +374,46 @@ def _cmd_watch(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_supervise(_args: argparse.Namespace) -> int:
+    report = supervise_once()
+    print(json.dumps(report, indent=2))
+    return int(bool(report.get("errors")))
+
+
 def _cmd_update(args: argparse.Namespace) -> int:
     """Safe update preserving user config, AdGuard YAML, data, certs, and secrets."""
     paths = resolve_paths()
     paths.ensure_dirs()
-    backup_path = create_backup(paths=paths, include_secrets=False)
-    print(f"Created pre-update config backup: {backup_path}")
+    repo = paths.repo_dir
+    if args.pull and (repo != REPO_ROOT or not (repo / ".git").exists()):
+        print("--pull requires the current Omega Git checkout or worktree.", file=sys.stderr)
+        return 1
+    # The fresh process consumes this marker once; never forward it to daemons.
+    previous = os.environ.pop("_OMEGA_UPDATE_BACKUP", "")
+    if args.pull or not previous or not Path(previous).is_file() or Path(previous).parent != paths.data_dir / "backups":
+        backup_path = create_backup(paths=paths, include_secrets=False)
+        print(f"Created pre-update config backup: {backup_path}", flush=True)
 
-    if args.pull and (paths.repo_dir / ".git").is_dir():
-        proc = subprocess.run(
-            ["git", "-C", str(paths.repo_dir), "pull", "--ff-only"],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        if proc.returncode != 0:
-            print(f"git pull failed: {(proc.stderr or proc.stdout).strip()}", file=sys.stderr)
+    if args.pull:
+        git = ["git", "-C", str(repo)]
+        try:
+            opts = dict(capture_output=True, text=True, timeout=60,
+                        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+            root = subprocess.run(git + ["rev-parse", "--show-toplevel"], **opts)
+            if root.returncode or not root.stdout.strip() or Path(root.stdout.strip()).resolve() != repo:
+                print("Unable to verify Omega checkout root.", file=sys.stderr)
+                return 1
+            proc = subprocess.run(git + ["pull", "--ff-only"], **opts)
+            if proc.returncode:
+                print("git pull --ff-only failed; no restart attempted.", file=sys.stderr)
+                return 1
+            command = [sys.executable, str(repo / "bin/omega-ctl"), "update"]
+            if args.restart:
+                command.append("--restart")
+            return subprocess.run(command, env={**os.environ, "_OMEGA_UPDATE_BACKUP": str(backup_path)}).returncode
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            print(f"Update failed: {exc}", file=sys.stderr)
             return 1
-        print(proc.stdout.strip() or "Repository up to date.")
 
     cfg = load_config(paths)
     save_config(cfg, paths)
@@ -478,7 +500,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ren.set_defaults(func=_cmd_render)
 
     p_sup = sub.add_parser("supervise", help="Run one supervisor check pass")
-    p_sup.set_defaults(func=lambda _a: (print(json.dumps(supervise_once(), indent=2)) or 0))
+    p_sup.set_defaults(func=_cmd_supervise)
 
     p_lr = sub.add_parser("logrotate", help="Rotate oversized logs in place")
     p_lr.set_defaults(func=lambda _a: (print("Rotated:", rotate_logs()) or 0))

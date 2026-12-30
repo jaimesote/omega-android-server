@@ -57,30 +57,32 @@ from omega_server.modules.adguard import (
 from omega_server.modules.hub import caddy_env, resolve_hub_engine, write_hub_artifacts
 
 
-def _service_pids(module_id: str, cfg: dict[str, Any], paths: OmegaPaths) -> list[int]:
+def _service_pids(module_id: str, cfg: dict[str, Any], paths: OmegaPaths, *,
+                  unknown: list[int] | None = None) -> list[int]:
     spec = MODULES_BY_ID.get(module_id)
     if spec is None or not spec.implemented:
         return []
     if module_id == "hub":
         caddy_pids = [pid for pid, _ in find_binary_pids("caddy", match_arg=str(paths.caddyfile))]
-        py_pids = [pid for pid, _ in find_module_pids("omega_server.modules.hub.proxy", config_dir=paths.config_dir)]
+        py_pids = [pid for pid, _ in find_module_pids("omega_server.modules.hub.proxy", config_dir=paths.config_dir, unknown=unknown)]
         return sorted(set(caddy_pids + py_pids))
     if module_id == "adguard":
-        proxy_pids = [pid for pid, _ in find_module_pids("omega_server.modules.adguard", config_dir=paths.config_dir)]
+        proxy_pids = [pid for pid, _ in find_module_pids("omega_server.modules.adguard", config_dir=paths.config_dir, unknown=unknown)]
         bin_pids = find_adguard_binary_pids(paths)
         return sorted(set(proxy_pids + bin_pids))
     if spec.entrypoint:
-        return [pid for pid, _ in find_module_pids(spec.entrypoint, config_dir=paths.config_dir, include_self=True)]
+        return [pid for pid, _ in find_module_pids(spec.entrypoint, config_dir=paths.config_dir, unknown=unknown, include_self=True)]
     return []
 
 
-def find_all_instance_processes(cfg: dict[str, Any], paths: OmegaPaths) -> dict[str, list[int]]:
+def find_all_instance_processes(cfg: dict[str, Any], paths: OmegaPaths, *,
+                                unknown: list[int] | None = None) -> dict[str, list[int]]:
     """Scan ALL known modules (enabled OR disabled) for live processes belonging to THIS instance."""
     found: dict[str, list[int]] = {}
     for spec in MODULES:
         if not spec.implemented:
             continue
-        pids = _service_pids(spec.id, cfg, paths)
+        pids = _service_pids(spec.id, cfg, paths, unknown=unknown)
         if pids:
             found[spec.id] = pids
     return found
@@ -279,22 +281,28 @@ def stop_service(module_id: str, cfg: dict[str, Any], paths: OmegaPaths, *, mark
     with named_lock("service-control", paths):
         if mark_manual:
             set_manual_stop(module_id, True, paths)
+        unknown: list[int] = []
+
+        def scan():
+            instances = find_module_pids(spec.entrypoint, config_dir=paths.config_dir,
+                                         include_self=True, unknown=unknown) if spec.entrypoint else []
+            if module_id == "hub":
+                instances += find_binary_pids("caddy", match_arg=str(paths.caddyfile))
+            return dict(instances)
+
+        targets = scan()
+        if scan() != targets or unknown:
+            return False, f"Unable to confirm process identity for '{module_id}'."
         if module_id == "adguard":
             ok_bin, msg_bin = stop_adguard_binary(paths)
-            proxy_pids = [pid for pid, _ in find_module_pids("omega_server.modules.adguard", config_dir=paths.config_dir)]
-            ok_px = terminate_pids(proxy_pids) if proxy_pids else True
-            leftover = _service_pids("adguard", cfg, paths)
-            if ok_bin and ok_px and not leftover:
-                return True, f"Stopped 'adguard' ({msg_bin})."
-            return False, f"Failed to stop 'adguard' completely; remaining PIDs: {leftover}"
-        pids = _service_pids(module_id, cfg, paths)
-        if not pids:
-            return True, f"Module '{module_id}' already stopped."
-        terminated = terminate_pids(pids)
-        remaining = _service_pids(module_id, cfg, paths)
-        if terminated and not remaining:
-            return True, f"Stopped '{module_id}'."
-        return False, f"Failed to terminate PIDs {remaining or pids} for '{module_id}'."
+            if not ok_bin:
+                return False, msg_bin
+        if targets and not terminate_pids(list(targets), expected=targets):
+            return False, f"Failed to terminate PIDs {list(targets)} for '{module_id}'."
+        remaining = scan()
+        if remaining or unknown or (module_id == "adguard" and find_adguard_binary_pids(paths)):
+            return False, f"Cannot confirm clean stop of '{module_id}'."
+        return True, f"Stopped '{module_id}'." if targets or module_id == "adguard" else f"Module '{module_id}' already stopped."
 
 
 def stop_all_instance_services(
@@ -319,7 +327,10 @@ def stop_all_instance_services(
         else:
             errors.append(f"{mid}: {msg}")
 
-    residual = find_all_instance_processes(cfg, paths)
+    unknown: list[int] = []
+    residual = find_all_instance_processes(cfg, paths, unknown=unknown)
+    if unknown:
+        errors.append(f"Cannot verify instance ownership for PIDs {unknown}")
     if residual:
         errors.append(f"Residual instance processes still running: {residual}")
     actually_stopped = [mid for mid in stopped if mid in running_map and mid not in residual]

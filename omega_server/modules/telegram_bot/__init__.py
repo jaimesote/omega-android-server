@@ -106,27 +106,31 @@ def handle_command(
     cmd = parts[0].split("@", 1)[0].lower() if parts else "/help"
     args = parts[1:]
 
-    if cmd in ("/start", "/help"):
+    if cmd in ("/start", "/help", "/ayuda"):
         if lang == "es":
             return True, (
                 "🛰️ Omega Server Bot\n"
-                "Comandos disponibles:\n"
+                "/help · /ayuda — Ver esta guía\n\nEstado y red\n"
                 "/status — Estado de servicios\n"
                 "/monitor — CPU, RAM, disco y batería\n"
                 "/hosts — Equipos LAN configurados\n"
-                "/wol <id> — Enviar Wake-on-LAN\n"
                 "/netwatch — Vecinos en red local\n"
-                "/report — Informe diario"
+                "/report — Informe diario\n\n"
+                "Encender un equipo\n"
+                "/wol <id> — Enviar Wake-on-LAN. Usa el ID de /hosts.\n"
+                "Ejemplo: /wol pc si el ID es pc. El envío no confirma el arranque."
             )
         return True, (
             "🛰️ Omega Server Bot\n"
-            "Available commands:\n"
+            "/help · /ayuda — Show this guide\n\nStatus and network\n"
             "/status — Service status\n"
             "/monitor — CPU, RAM, storage & battery\n"
             "/hosts — Configured LAN hosts\n"
-            "/wol <id> — Send Wake-on-LAN\n"
             "/netwatch — LAN neighbor summary\n"
-            "/report — Daily digest"
+            "/report — Daily digest\n\n"
+            "Wake a host\n"
+            "/wol <id> — Send Wake-on-LAN using an ID from /hosts.\n"
+            "Example: /wol pc if the ID is pc. Sending does not confirm startup."
         )
 
     if cmd == "/status":
